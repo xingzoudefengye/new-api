@@ -197,8 +197,9 @@ func effectiveModelPricing(values map[string]map[string]any, name string) Pricin
 	if _, exists := result["ModelPrice"]; exists {
 		return result
 	}
+	_, ratioConfigured := result["ModelRatio"]
 	if _, exists := result["ModelRatio"]; !exists && operation_setting.SelfUseModeEnabled {
-		result["ModelRatio"] = float64(37.5)
+		result["ModelRatio"] = ratio_setting.DefaultModelRatio
 	}
 	// Completion ratios include engine-enforced model defaults. Expose their
 	// effective value without persisting them into the editable configuration.
@@ -206,7 +207,12 @@ func effectiveModelPricing(values map[string]map[string]any, name string) Pricin
 	if ratio, exists := result["CompletionRatio"].(float64); exists {
 		configuredCompletion = &ratio
 	}
-	result["CompletionRatio"] = ratio_setting.ResolveCompletionRatio(name, configuredCompletion).Ratio
+	if !ratioConfigured && configuredCompletion == nil {
+		// 未配置任何价格的新模型：输出默认按输入的 5 倍（¥5/1M）。
+		result["CompletionRatio"] = ratio_setting.DefaultCompletionRatio
+	} else {
+		result["CompletionRatio"] = ratio_setting.ResolveCompletionRatio(name, configuredCompletion).Ratio
+	}
 	for key, fallback := range map[string]float64{
 		"CacheRatio":       ratio_setting.DefaultCacheRatio,
 		"CreateCacheRatio": ratio_setting.DefaultCreateCacheRatio,

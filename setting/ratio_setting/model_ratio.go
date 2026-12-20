@@ -17,6 +17,14 @@ const (
 	RMB     = USD / USD2RMB
 )
 
+// 未配置价格的新模型默认按输入 ¥1 / 输出 ¥5（每 1M tokens）计费。
+// 页面价 = 倍率 × 2 × USDExchangeRate(6.7)，输入倍率 1 / 13.4 即 ¥1，输出倍率 5 即 ¥5。
+// 调整 USDExchangeRate 时需同步这两个默认值。
+const (
+	DefaultModelRatio      = 0.07462686567164179 // 1 / (2 × 6.7)
+	DefaultCompletionRatio = 5.0
+)
+
 // modelRatio
 // https://platform.openai.com/docs/models/model-endpoint-compatibility
 // https://cloud.baidu.com/doc/WENXINWORKSHOP/s/Blfmc9dlf
@@ -387,7 +395,7 @@ func GetModelRatio(name string) (float64, bool, string) {
 
 	ratio, ok := modelRatioMap.Get(name)
 	if !ok {
-		return 37.5, operation_setting.SelfUseModeEnabled, name
+		return DefaultModelRatio, operation_setting.SelfUseModeEnabled, name
 	}
 	return ratio, true, name
 }
@@ -442,11 +450,30 @@ type CompletionRatioInfo struct {
 	Locked bool    `json:"locked"`
 }
 
+// IsUnpricedModel reports whether the model has neither an explicit ratio nor
+// a fixed price configured. Such models receive the built-in default pricing.
+func IsUnpricedModel(name string) bool {
+	name = FormatMatchingModelName(name)
+	if _, ok := modelRatioMap.Get(name); ok {
+		return false
+	}
+	_, ok := modelPriceMap.Get(name)
+	return !ok
+}
+
 func GetCompletionRatioInfo(name string) CompletionRatioInfo {
 	name = FormatMatchingModelName(name)
 	var configured *float64
 	if ratio, ok := completionRatioMap.Get(name); ok {
 		configured = &ratio
+	}
+	// 未配置价格的模型不套用老模型按前缀硬编码的输出倍率（如 gpt-* = 2），
+	// 默认输出倍率固定为 5，与默认输入倍率组成 ¥1 / ¥5。
+	if IsUnpricedModel(name) {
+		if configured != nil {
+			return CompletionRatioInfo{Ratio: *configured}
+		}
+		return CompletionRatioInfo{Ratio: DefaultCompletionRatio}
 	}
 	return ResolveCompletionRatio(name, configured)
 }
@@ -749,5 +776,5 @@ func GetModelRatioOrPrice(model string) (float64, bool, bool) { // price or rati
 	if success {
 		return modelRatio, false, true
 	}
-	return 37.5, false, false
+	return DefaultModelRatio, false, false
 }
