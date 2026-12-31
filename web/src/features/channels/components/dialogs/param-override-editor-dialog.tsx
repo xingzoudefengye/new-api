@@ -29,7 +29,6 @@ import {
   type DragEvent,
   type KeyboardEvent,
   useCallback,
-  useEffect,
   useMemo,
   useState,
 } from 'react'
@@ -85,6 +84,7 @@ type ParamOverrideOperation = {
   keep_origin: boolean
   logic: string
   conditions: ParamOverrideCondition[]
+  prune_draft: PruneObjectsDraft | null
 }
 
 export type ParamOverrideEditorDialogProps = {
@@ -140,6 +140,7 @@ const CONDITION_MODE_OPTIONS = [
   { label: 'Prefix', value: 'prefix' },
   { label: 'Suffix', value: 'suffix' },
   { label: 'Contains', value: 'contains' },
+  { label: 'Regex', value: 'regex' },
   { label: 'Greater Than', value: 'gt' },
   { label: 'Greater Than or Equal', value: 'gte' },
   { label: 'Less Than', value: 'lt' },
@@ -243,6 +244,7 @@ const MODE_DESCRIPTIONS: Record<string, string> = {
   move_header: 'Move a request header',
 }
 
+const CLAUDE_CACHE_CONTEXT_KEY = 'claude_prompt_cache_key'
 const SYNC_TARGET_TYPE_OPTIONS = [
   { label: 'Request Body Field', value: 'json' },
   { label: 'Request Header Field', value: 'header' },
@@ -473,6 +475,14 @@ const parseLooseValue = (valueText: string): unknown => {
   }
 }
 
+const parseConditionValue = (
+  condition: Pick<ParamOverrideCondition, 'mode' | 'value_text'>
+): unknown => {
+  // Regex patterns are literal strings, even when they look like JSON values.
+  if (condition.mode === 'regex') return condition.value_text
+  return parseLooseValue(condition.value_text)
+}
+
 const verifyJSON = (text: string): boolean => {
   try {
     JSON.parse(text)
@@ -509,6 +519,10 @@ const normalizeOperation = (
     ? (operation.mode as string)
     : 'set',
   value_text: toValueText(operation.value),
+  prune_draft:
+    operation.mode === 'prune_objects'
+      ? parsePruneObjectsDraft(toValueText(operation.value))
+      : null,
   keep_origin: operation.keep_origin === true,
   from: typeof operation.from === 'string' ? operation.from : '',
   to: typeof operation.to === 'string' ? operation.to : '',
@@ -678,6 +692,9 @@ const parseSyncTargetSpec = (spec: string): { type: string; key: string } => {
   if (idx < 0) return { type: 'json', key: raw }
   const prefix = raw.slice(0, idx).trim().toLowerCase()
   const key = raw.slice(idx + 1).trim()
+  if (prefix === 'context' && key === CLAUDE_CACHE_CONTEXT_KEY) {
+    return { type: 'context', key }
+  }
   return prefix === 'header' ? { type: 'header', key } : { type: 'json', key }
 }
 
@@ -762,14 +779,7 @@ const buildReturnErrorValueText = (
 
 // prune_objects helpers
 
-type PruneRule = {
-  id: string
-  path: string
-  mode: string
-  value_text: string
-  invert: boolean
-  pass_missing_key: boolean
-}
+type PruneRule = ParamOverrideCondition
 
 type PruneObjectsDraft = {
   simpleMode: boolean
@@ -778,17 +788,6 @@ type PruneObjectsDraft = {
   recursive: boolean
   rules: PruneRule[]
 }
-
-const normalizePruneRule = (rule: Record<string, unknown> = {}): PruneRule => ({
-  id: nextLocalId(),
-  path: typeof rule.path === 'string' ? rule.path : '',
-  mode: CONDITION_MODE_VALUES.has(rule.mode as string)
-    ? (rule.mode as string)
-    : 'full',
-  value_text: toValueText(rule.value),
-  invert: rule.invert === true,
-  pass_missing_key: rule.pass_missing_key === true,
-})
 
 const parsePruneObjectsDraft = (valueText: string): PruneObjectsDraft => {
   const defaults: PruneObjectsDraft = {
@@ -815,13 +814,13 @@ const parsePruneObjectsDraft = (valueText: string): PruneObjectsDraft => {
         for (const [path, value] of Object.entries(
           parsed.where as Record<string, unknown>
         )) {
-          rules.push(normalizePruneRule({ path, mode: 'full', value }))
+          rules.push(normalizeCondition({ path, mode: 'full', value }))
         }
       }
       if (Array.isArray(parsed.conditions)) {
         for (const item of parsed.conditions) {
           if (item && typeof item === 'object') {
-            rules.push(normalizePruneRule(item))
+            rules.push(normalizeCondition(item))
           }
         }
       } else if (
@@ -832,7 +831,7 @@ const parsePruneObjectsDraft = (valueText: string): PruneObjectsDraft => {
         for (const [path, value] of Object.entries(
           parsed.conditions as Record<string, unknown>
         )) {
-          rules.push(normalizePruneRule({ path, mode: 'full', value }))
+          rules.push(normalizeCondition({ path, mode: 'full', value }))
         }
       }
       const typeText =
@@ -874,8 +873,9 @@ const buildPruneObjectsValueText = (draft: PruneObjectsDraft): string => {
         path: String(rule.path || '').trim(),
         mode: CONDITION_MODE_VALUES.has(rule.mode) ? rule.mode : 'full',
       }
-      const valueRaw = String(rule.value_text || '').trim()
-      if (valueRaw !== '') conditionPayload.value = parseLooseValue(valueRaw)
+      if (rule.mode === 'regex' || rule.value_text.trim() !== '') {
+        conditionPayload.value = parseConditionValue(rule)
+      }
       if (rule.invert) conditionPayload.invert = true
       if (rule.pass_missing_key) conditionPayload.pass_missing_key = true
       return conditionPayload
@@ -922,7 +922,7 @@ const buildConditionPayload = (
   const payload: Record<string, unknown> = {
     path,
     mode: condition.mode || 'full',
-    value: parseLooseValue(condition.value_text),
+    value: parseConditionValue(condition),
   }
   if (condition.invert) payload.invert = true
   if (condition.pass_missing_key) payload.pass_missing_key = true
@@ -982,7 +982,18 @@ const validateOperations = (
 
     if (mode === 'prune_objects') {
       const raw = op.value_text.trim()
-      if (!raw) {
+      const draft = op.prune_draft
+      const hasDraftCondition =
+        draft &&
+        (draft.typeText.trim() ||
+          (!draft.simpleMode && draft.rules.some((rule) => rule.path.trim())))
+      const parsed = parseLooseValue(raw)
+      // Imported object rules can explicitly match an empty type string.
+      const hasExplicitType =
+        parsed !== null &&
+        typeof parsed === 'object' &&
+        Object.hasOwn(parsed, 'type')
+      if (!raw || (draft && !hasDraftCondition && !hasExplicitType)) {
         return t('Rule {{line}} prune_objects is missing conditions', { line })
       }
     }
@@ -1151,7 +1162,7 @@ export function ParamOverrideEditorDialog(
   const [jsonText, setJsonText] = useState('')
   const [jsonError, setJsonError] = useState('')
   const [operationSearch, setOperationSearch] = useState('')
-  const [selectedOperationId, setSelectedOperationId] = useState('')
+  const [selection, setSelectedOperationId] = useState('')
   const [expandedConditions, setExpandedConditions] = useState<
     Record<string, boolean>
   >({})
@@ -1163,9 +1174,11 @@ export function ParamOverrideEditorDialog(
   const [templatePresetKey, setTemplatePresetKey] =
     useState('operations_default')
 
-  // Initialize state when dialog opens
-  useEffect(() => {
-    if (!props.open) return
+  // Reset the draft before rendering a reopened dialog or an external edit.
+  const [loadedValue, setLoadedValue] = useState<string | null>(null)
+  if (!props.open && loadedValue !== null) setLoadedValue(null)
+  if (props.open && loadedValue !== props.value) {
+    setLoadedValue(props.value)
     const state = parseInitialState(props.value)
     setEditMode(state.editMode)
     setVisualMode(state.visualMode)
@@ -1184,18 +1197,11 @@ export function ParamOverrideEditorDialog(
     } else {
       setTemplatePresetKey('operations_default')
     }
-  }, [props.open, props.value])
+  }
 
-  // Keep selectedOperationId valid
-  useEffect(() => {
-    if (operations.length === 0) {
-      setSelectedOperationId('')
-      return
-    }
-    if (!operations.some((o) => o.id === selectedOperationId)) {
-      setSelectedOperationId(operations[0].id)
-    }
-  }, [operations, selectedOperationId])
+  const selectedOperationId = operations.some((op) => op.id === selection)
+    ? selection
+    : operations[0]?.id || ''
 
   // Template preset options filtered by group
   const templatePresetOptions = useMemo(
@@ -1248,12 +1254,7 @@ export function ParamOverrideEditorDialog(
     return parseReturnErrorDraft(selectedOperation.value_text)
   }, [selectedOperation])
 
-  const pruneObjectsDraft = useMemo(() => {
-    if (!selectedOperation || selectedOperation.mode !== 'prune_objects') {
-      return null
-    }
-    return parsePruneObjectsDraft(selectedOperation.value_text)
-  }, [selectedOperation])
+  const pruneObjectsDraft = selectedOperation?.prune_draft ?? null
 
   const topOperationModes = useMemo(() => {
     const counts: Record<string, number> = {}
@@ -1273,7 +1274,17 @@ export function ParamOverrideEditorDialog(
   const updateOperation = useCallback(
     (operationId: string, patch: Partial<ParamOverrideOperation>) => {
       setOperations((prev) =>
-        prev.map((o) => (o.id === operationId ? { ...o, ...patch } : o))
+        prev.map((op) => {
+          if (op.id !== operationId) return op
+          const next = { ...op, ...patch }
+          if (next.mode !== op.mode || patch.value_text !== undefined) {
+            next.prune_draft =
+              next.mode === 'prune_objects'
+                ? parsePruneObjectsDraft(next.value_text)
+                : null
+          }
+          return next
+        })
       )
     },
     []
@@ -1303,11 +1314,20 @@ export function ParamOverrideEditorDialog(
         conditions: source.conditions.map((c) => ({
           path: c.path,
           mode: c.mode,
-          value: parseLooseValue(c.value_text),
+          value: parseConditionValue(c),
           invert: c.invert,
           pass_missing_key: c.pass_missing_key,
         })),
       })
+      if (source.prune_draft) {
+        cloned.prune_draft = {
+          ...source.prune_draft,
+          rules: source.prune_draft.rules.map((rule) => ({
+            ...rule,
+            id: nextLocalId(),
+          })),
+        }
+      }
       insertedId = cloned.id
       const next = [...prev]
       next.splice(idx + 1, 0, cloned)
@@ -1403,13 +1423,17 @@ export function ParamOverrideEditorDialog(
       setOperations((prev) =>
         prev.map((op) => {
           if (op.id !== operationId) return op
-          const draft = parsePruneObjectsDraft(op.value_text)
+          const draft = op.prune_draft
+          if (!draft) return op
           const nextDraft =
             typeof updater === 'function'
               ? updater(draft)
               : { ...draft, ...updater }
           return {
             ...op,
+            // Keep unfinished rows and their IDs in local state. The serialized
+            // value is only the valid payload, never the source of the next edit.
+            prune_draft: nextDraft,
             value_text: buildPruneObjectsValueText(nextDraft),
           }
         })
@@ -1423,7 +1447,7 @@ export function ParamOverrideEditorDialog(
       updatePruneObjectsDraft(operationId, (draft) => ({
         ...draft,
         simpleMode: false,
-        rules: [...draft.rules, normalizePruneRule({})],
+        rules: [...draft.rules, createDefaultCondition()],
       }))
     },
     [updatePruneObjectsDraft]
@@ -2563,6 +2587,7 @@ function ConditionEditor(conditionEditorProps: ConditionEditorProps) {
                   {t('Match Mode')}
                 </label>
                 <Combobox
+                  aria-label={t('Match Mode')}
                   options={CONDITION_MODE_OPTIONS.map((o) => ({
                     value: o.value,
                     label: t(o.label),
@@ -2584,6 +2609,7 @@ function ConditionEditor(conditionEditorProps: ConditionEditorProps) {
                   {t('Match Value')}
                 </label>
                 <Input
+                  aria-label={t('Match Value')}
                   value={condition.value_text}
                   onChange={(e) =>
                     conditionEditorProps.updateCondition(
@@ -2592,7 +2618,7 @@ function ConditionEditor(conditionEditorProps: ConditionEditorProps) {
                       { value_text: e.target.value }
                     )
                   }
-                  placeholder='gpt'
+                  placeholder={condition.mode === 'regex' ? '^gpt-' : 'gpt'}
                   className='h-8 text-xs'
                 />
               </div>
@@ -3069,6 +3095,7 @@ function PruneObjectsEditor(pruneObjectsEditorProps: PruneObjectsEditorProps) {
                           {t('Match Mode')}
                         </label>
                         <Combobox
+                          aria-label={t('Match Mode')}
                           options={CONDITION_MODE_OPTIONS.map((o) => ({
                             value: o.value,
                             label: t(o.label),
@@ -3090,6 +3117,7 @@ function PruneObjectsEditor(pruneObjectsEditorProps: PruneObjectsEditorProps) {
                           {t('Match Value (optional)')}
                         </label>
                         <Input
+                          aria-label={t('Match Value (optional)')}
                           value={rule.value_text}
                           onChange={(e) =>
                             pruneObjectsEditorProps.updateRule(
@@ -3158,6 +3186,10 @@ type SyncFieldsEditorProps = {
 
 function SyncFieldsEditor(syncFieldsEditorProps: SyncFieldsEditorProps) {
   const { t } = useTranslation()
+  const isClaudeCache = syncFieldsEditorProps.syncFromTarget.type === 'context'
+  const sourceOptions = isClaudeCache
+    ? [{ label: 'Context', value: 'context' }]
+    : SYNC_TARGET_TYPE_OPTIONS
   return (
     <div className='space-y-3'>
       <label className='text-xs font-medium'>{t('Sync Endpoints')}</label>
@@ -3168,7 +3200,8 @@ function SyncFieldsEditor(syncFieldsEditorProps: SyncFieldsEditorProps) {
           </label>
           <div className='flex gap-2'>
             <Select
-              items={SYNC_TARGET_TYPE_OPTIONS.map((o) => ({
+              disabled={isClaudeCache}
+              items={sourceOptions.map((o) => ({
                 value: o.value,
                 label: t(o.label),
               }))}
@@ -3191,7 +3224,7 @@ function SyncFieldsEditor(syncFieldsEditorProps: SyncFieldsEditorProps) {
               </SelectTrigger>
               <SelectContent alignItemWithTrigger={false}>
                 <SelectGroup>
-                  {SYNC_TARGET_TYPE_OPTIONS.map((o) => (
+                  {sourceOptions.map((o) => (
                     <SelectItem key={o.value} value={o.value}>
                       {t(o.label)}
                     </SelectItem>
@@ -3200,6 +3233,7 @@ function SyncFieldsEditor(syncFieldsEditorProps: SyncFieldsEditorProps) {
               </SelectContent>
             </Select>
             <Input
+              readOnly={isClaudeCache}
               value={syncFieldsEditorProps.syncFromTarget.key}
               onChange={(e) =>
                 syncFieldsEditorProps.updateOperation(
@@ -3227,6 +3261,7 @@ function SyncFieldsEditor(syncFieldsEditorProps: SyncFieldsEditorProps) {
                 value: o.value,
                 label: t(o.label),
               }))}
+              disabled={isClaudeCache}
               value={syncFieldsEditorProps.syncToTarget.type || 'json'}
               onValueChange={(v) =>
                 v !== null &&
@@ -3255,6 +3290,7 @@ function SyncFieldsEditor(syncFieldsEditorProps: SyncFieldsEditorProps) {
               </SelectContent>
             </Select>
             <Input
+              readOnly={isClaudeCache}
               value={syncFieldsEditorProps.syncToTarget.key}
               onChange={(e) =>
                 syncFieldsEditorProps.updateOperation(
@@ -3275,6 +3311,11 @@ function SyncFieldsEditor(syncFieldsEditorProps: SyncFieldsEditorProps) {
       </div>
       <div className='flex flex-wrap gap-1'>
         {[
+          {
+            label: t('Claude prompt cache key'),
+            from: `context:${CLAUDE_CACHE_CONTEXT_KEY}`,
+            to: 'json:prompt_cache_key',
+          },
           {
             label: 'header:session_id -> json:prompt_cache_key',
             from: 'header:session_id',

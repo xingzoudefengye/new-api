@@ -44,6 +44,7 @@
 </p>
 
 <p align="center">
+  <a href="#screenshots">项目截图</a> •
   <a href="#capabilities">核心能力</a> •
   <a href="#quick-start">快速开始</a> •
   <a href="#deployment">部署运维</a> •
@@ -74,6 +75,20 @@ New API 是面向应用、Agent 和团队的自托管 AI 网关。将不同厂�
 
 ---
 
+<a id="screenshots"></a>
+
+## 项目截图
+
+以下账号、渠道、插件安装状态、用量、价格和费用均为模拟数据，插件市场展示官方目录。点击图片可查看原图。
+
+| 数据看板 | 插件市场 |
+| --- | --- |
+| [![数据看板：模拟请求量、费用和性能指标](assets/screenshots/dashboard.zh-CN.jpg)](assets/screenshots/dashboard.zh-CN.jpg) | [![插件市场：官方插件目录与模拟安装状态](assets/screenshots/plugin-marketplace.zh-CN.jpg)](assets/screenshots/plugin-marketplace.zh-CN.jpg) |
+| **模型广场** | **使用日志** |
+| [![模型广场：模拟模型价格与可用状态](assets/screenshots/models.zh-CN.jpg)](assets/screenshots/models.zh-CN.jpg) | [![使用日志：模拟 Token 用量、费用和响应耗时](assets/screenshots/usage-logs.zh-CN.jpg)](assets/screenshots/usage-logs.zh-CN.jpg) |
+
+---
+
 ## 🤝 我们信任的合作伙伴
 
 <p align="center">
@@ -89,9 +104,6 @@ New API 是面向应用、Agent 和团队的自托管 AI 网关。将不同厂�
   </a><!--
   --><a href="https://bda.pku.edu.cn/" target="_blank">
     <img src="./docs/images/pku.png" alt="北京大学" height="80" />
-  </a><!--
-  --><a href="https://www.compshare.cn/?ytag=GPU_yy_gh_newapi" target="_blank">
-    <img src="./docs/images/ucloud.png" alt="UCloud 优刻得" height="80" />
   </a><!--
   --><a href="https://www.aliyun.com/" target="_blank">
     <img src="./docs/images/aliyun.png" alt="阿里云" height="80" />
@@ -234,6 +246,16 @@ docker compose logs -f new-api
 
 从[发布页](https://github.com/QuantumNous/new-api/releases)选择明确的镜像版本，阅读升级说明并先备份再升级。`latest` 会随发布构建变化；已有实例应按实际版本评估迁移与兼容性。
 
+**已有 Compose 部署**请在本地 `docker-compose.yml` 的 `new-api` 服务下补上 `stop_grace_period: 3m`。仅拉取新镜像不会更新此配置。首次重建时运行 `docker compose up -d --timeout 180 new-api`，给旧容器也预留 3 分钟，以便服务完成正在处理的请求并将剩余的批量更新写入数据库。
+
+### 从桌面版迁移
+
+新版本不再提供 [New-API-App](https://github.com/QuantumNous/new-api/tree/v1.0.0/electron)。请从[发布页](https://github.com/QuantumNous/new-api/releases)下载对应平台的独立可执行文件，然后在桌面版的系统托盘菜单中选择 **Quit** 退出程序。
+
+如果使用 SQLite，请找到包含 `new-api.db` 的 `data` 目录（Windows 下可在 `%APPDATA%` 中查找）。将整个目录复制到长期保存的位置，保留原目录作为备份。确保未设置 `SQL_DSN`，并将 `SQLITE_PATH` 设为副本中 `new-api.db` 的绝对路径。
+
+如仅在本机使用，请设置 `HOST=127.0.0.1`，启动独立版后用浏览器打开 [http://127.0.0.1:3000](http://127.0.0.1:3000)。
+
 <a id="development"></a>
 
 ## 开发与扩展
@@ -266,11 +288,10 @@ bun run dev -- --port 5173
 | `relay/` | 上游适配与请求调度 |
 | `service/`、`model/` | 业务逻辑与持久化 |
 | [relaykit/](./relaykit/README.md) | 可独立构建的协议 DTO 与转换 Go 模块 |
-| [plugins/tasks/](./plugins/tasks/) | JavaScript 任务插件；编写方式与宿主边界见 [Task Plugin API v1](./docs/plugin-api/v1.md) |
+| [plugins/tasks/](./plugins/tasks/) | JavaScript 任务插件；编写方式与宿主边界见 [Task Plugin API v1](./pluginkit/v1.md) |
 | `web/` | Web 控制台，参阅[前端开发约定](./web/AGENTS.md) |
-| [electron/](./electron/README.md) | 桌面封装与打包 |
 
-贡献前请阅读 [AGENTS.md](./AGENTS.md)。按改动范围执行检查：Go 模块使用 `make test`；前端在 `web/` 下运行 `bun run typecheck`、`bun run lint`、`bun run test` 和 `bun run build`。修改 RelayKit 后还必须在 `relaykit/` 下执行 `GOWORK=off go build ./...`。
+贡献前请阅读 [AGENTS.md](./AGENTS.md)。按改动范围执行检查：Go 模块使用 `make test`；前端在 `web/` 下运行 `bun check -b`、`bun run lint`、`bun run test` 和 `bun run build`。修改 RelayKit 后还必须在 `relaykit/` 下执行 `GOWORK=off go build ./...`。
 
 <a id="documentation"></a>
 

@@ -28,9 +28,10 @@ import userEvent from '@testing-library/user-event'
 import { Toaster } from 'sonner'
 import { afterEach, expect, it, vi } from 'vitest'
 
-import { api } from '@/lib/api'
+import { api, type ApiRequestConfig } from '@/lib/api'
 
 import { SystemTasksPanel } from '../components/system-tasks-panel'
+import { SystemTasksTable } from '../components/system-tasks-table'
 
 const task = {
   id: 1,
@@ -61,25 +62,27 @@ afterEach(() => {
 })
 
 it('filters history on the server and resets pagination without hiding active tasks', async () => {
-  const get = vi.spyOn(api, 'get').mockImplementation(async (_url, config) => {
-    if (config?.params?.scope === 'active') {
-      return {
-        data: {
-          success: true,
-          data: [
-            {
-              ...task,
-              task_id: 'active',
-              status: 'running',
-              locked_by: 'active-runner',
-            },
-          ],
-          total: 1,
-        },
+  const get = vi
+    .spyOn(api, 'get')
+    .mockImplementation(async (_url, config?: ApiRequestConfig) => {
+      if (config?.params?.scope === 'active') {
+        return {
+          data: {
+            success: true,
+            data: [
+              {
+                ...task,
+                task_id: 'active',
+                status: 'running',
+                locked_by: 'active-runner',
+              },
+            ],
+            total: 1,
+          },
+        }
       }
-    }
-    return { data: { success: true, data: [task], total: 21 } }
-  })
+      return { data: { success: true, data: [task], total: 21 } }
+    })
   const client = renderPanel()
   await screen.findByRole('combobox', { name: 'Type' })
   await userEvent.click(
@@ -132,15 +135,17 @@ it('keeps filters available and disables cleanup when history is empty', async (
 })
 
 it('requires confirmation and cleans all matching history pages using the selected filters', async () => {
-  vi.spyOn(api, 'get').mockImplementation(async (_url, config) => ({
-    data: {
-      success: true,
-      data: config?.params?.scope === 'active' ? [] : [task],
-      total: 21,
-    },
-  }))
+  vi.spyOn(api, 'get').mockImplementation(
+    async (_url, config?: ApiRequestConfig) => ({
+      data: {
+        success: true,
+        data: config?.params?.scope === 'active' ? [] : [task],
+        total: 21,
+      },
+    })
+  )
   const remove = vi
-    .spyOn(api, 'delete')
+    .spyOn(api, 'post')
     .mockResolvedValue({ data: { success: true, data: { deleted_count: 20 } } })
   const client = renderPanel()
   await userEvent.selectOptions(
@@ -169,9 +174,13 @@ it('requires confirmation and cleans all matching history pages using the select
     })
   )
   await waitFor(() =>
-    expect(remove).toHaveBeenCalledWith('/api/system-task/history', {
-      params: { type: 'model_update', status: '' },
-    })
+    expect(remove).toHaveBeenCalledWith(
+      '/api/system-task/history/clear',
+      undefined,
+      {
+        params: { type: 'model_update', status: '' },
+      }
+    )
   )
   await waitFor(() =>
     expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
@@ -191,7 +200,7 @@ it('retains the confirmation and shows the server error when cleanup fails', asy
       finishCleanup = resolve
     }
   )
-  vi.spyOn(api, 'delete').mockReturnValue(response)
+  vi.spyOn(api, 'post').mockReturnValue(response)
   const client = renderPanel()
   await waitFor(() =>
     expect(
@@ -217,26 +226,28 @@ it('retains the confirmation and shows the server error when cleanup fails', asy
 
 it('shows history query failures without hiding active tasks and allows retry', async () => {
   let historyFailed = true
-  vi.spyOn(api, 'get').mockImplementation(async (_url, config) => {
-    if (config?.params?.scope === 'history' && historyFailed) {
-      return { data: { success: false, message: 'History unavailable' } }
+  vi.spyOn(api, 'get').mockImplementation(
+    async (_url, config?: ApiRequestConfig) => {
+      if (config?.params?.scope === 'history' && historyFailed) {
+        return { data: { success: false, message: 'History unavailable' } }
+      }
+      return {
+        data: {
+          success: true,
+          data: [
+            {
+              ...task,
+              locked_by:
+                config?.params?.scope === 'active'
+                  ? 'active-runner'
+                  : 'history-runner',
+            },
+          ],
+          total: 1,
+        },
+      }
     }
-    return {
-      data: {
-        success: true,
-        data: [
-          {
-            ...task,
-            locked_by:
-              config?.params?.scope === 'active'
-                ? 'active-runner'
-                : 'history-runner',
-          },
-        ],
-        total: 1,
-      },
-    }
-  })
+  )
   const client = renderPanel()
   expect(await screen.findByText('History unavailable')).toBeVisible()
   expect(screen.getByText('active-runner')).toBeVisible()
@@ -253,14 +264,16 @@ it('shows history query failures without hiding active tasks and allows retry', 
 
 it('refreshes history when the last running task finishes', async () => {
   let finished = false
-  vi.spyOn(api, 'get').mockImplementation(async (_url, config) => {
-    const active = config?.params?.scope === 'active'
-    const data =
-      active === finished
-        ? []
-        : [{ ...task, status: finished ? 'succeeded' : 'running' }]
-    return { data: { success: true, data, total: data.length } }
-  })
+  vi.spyOn(api, 'get').mockImplementation(
+    async (_url, config?: ApiRequestConfig) => {
+      const active = config?.params?.scope === 'active'
+      const data =
+        active === finished
+          ? []
+          : [{ ...task, status: finished ? 'succeeded' : 'running' }]
+      return { data: { success: true, data, total: data.length } }
+    }
+  )
   const client = renderPanel()
   await screen.findByText('No historical system tasks.')
   finished = true
@@ -273,4 +286,56 @@ it('refreshes history when the last running task finishes', async () => {
   )
   expect(screen.getByText('history-runner')).toBeVisible()
   client.clear()
+})
+
+it('opens recovery diagnostics by keyboard for channel tests and accepts old results', async () => {
+  render(
+    <SystemTasksTable
+      tasks={[
+        {
+          ...task,
+          type: 'channel_test',
+          task_id: 'legacy',
+          status: 'succeeded',
+          result: { tested: 3 },
+        },
+        {
+          ...task,
+          type: 'channel_test',
+          status: 'succeeded',
+          result: {
+            recovery_failures: [
+              {
+                channel_id: 229,
+                model: 'mapped-model',
+                reason: 'slow',
+                elapsed_ms: 49000,
+                threshold_ms: 20000,
+              },
+              {
+                channel_id: 162,
+                model: 'other-model',
+                reason: 'upstream',
+                status_code: 401,
+                elapsed_ms: 112,
+              },
+            ],
+            omitted_failures: 1,
+          },
+        },
+      ]}
+    />
+  )
+  const trigger = screen.getByRole('button', { name: 'Not restored (3)' })
+  trigger.focus()
+  await userEvent.keyboard('{Enter}')
+  const details = await screen.findByRole('dialog', {
+    name: 'Channels not restored',
+  })
+  expect(within(details).getByText('#229 · mapped-model')).toBeVisible()
+  expect(within(details).getByText(/49,000 ms.*20,000 ms/)).toBeVisible()
+  expect(within(details).getByText(/HTTP 401/)).toBeVisible()
+  expect(trigger).toHaveAttribute('aria-expanded', 'true')
+  await userEvent.keyboard('{Escape}')
+  await waitFor(() => expect(trigger).toHaveAttribute('aria-expanded', 'false'))
 })

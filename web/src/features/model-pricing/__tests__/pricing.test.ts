@@ -116,6 +116,42 @@ describe('shared model pricing', () => {
     ])
   })
 
+  it('keeps the same model’s built-in rate inherited when saving only a provider rate', () => {
+    const options = pricingOptions({
+      BillingMode: JSON.stringify({ image: 'tiered_expr' }),
+      BillingExpr: JSON.stringify({ image: 'tier("base", p * 2)' }),
+    })
+    const snapshot: ModelPricingConfig = {
+      options,
+      empty_version: 'empty',
+      entries: [
+        {
+          model_name: 'image',
+          version: 'v1',
+          configured: {},
+          effective: {
+            'billing_setting.billing_mode': 'tiered_expr',
+            'billing_setting.billing_expr': 'tier("base", p * 2)',
+          },
+        },
+      ],
+    }
+    const draft = applyPricingDraft(options, {
+      name: 'image',
+      providerPricesOnly: true,
+      pluginBillingExpr: { images: 'u("count") * 0.6' },
+    })
+    expect(buildPricingChanges(snapshot, options, draft)).toEqual([
+      {
+        model_name: 'image',
+        expected_version: 'v1',
+        pricing: {
+          'billing_setting.plugin_billing_expr': { images: 'u("count") * 0.6' },
+        },
+      },
+    ])
+  })
+
   it('clears conflicting expression settings when a fixed price is selected for sync', () => {
     const options = pricingOptions({
       ModelRatio: '{"example":1}',
@@ -141,6 +177,21 @@ describe('shared model pricing', () => {
         pricingFromDraft({ name: 'example', billingMode: 'per-request', price })
       ).toThrow()
     }
+  })
+
+  it('reads expression drafts from the form fields over loaded option keys', () => {
+    const options = pricingOptions({
+      'billing_setting.billing_mode': '{}',
+      'billing_setting.billing_expr': '{}',
+      BillingMode: '{"example":"tiered_expr"}',
+      BillingExpr: '{"example":"tier(\\"base\\", p * 2)"}',
+    })
+    expect(JSON.parse(options['billing_setting.billing_expr'])).toEqual({
+      example: 'tier("base", p * 2)',
+    })
+    expect(JSON.parse(options['billing_setting.billing_mode'])).toEqual({
+      example: 'tiered_expr',
+    })
   })
 })
 

@@ -50,6 +50,11 @@ export type ModelPricingDescription = {
 }
 
 export type ModelPricingPluginVariant = {
+  channel_ids?: number[]
+  price_source?: 'model' | 'plugin' | 'per_call' | 'ratio' | ''
+  price_model?: string
+  issue?: 'unconfigured' | 'incompatible'
+
   plugin_key: string
   plugin_name: string
   icon?: string
@@ -58,10 +63,15 @@ export type ModelPricingPluginVariant = {
   configured: string
   effective: string
   compatible: boolean
+  // The plugin also relays the model: a model-level price prices its tasks
+  // only per call or with u().
+  relay?: boolean
   stale?: boolean
 }
 
 export type ModelPricingEntry = ModelPricingDescription & {
+  ordinary_channel_ids?: number[]
+  ordinary_priced?: boolean
   plugin_variants?: ModelPricingPluginVariant[]
   model_name: string
   version: string
@@ -106,6 +116,8 @@ export async function previewModelPricing(request: {
 }): Promise<{
   effective: PricingValues
   cacheWriteMode?: CacheWriteMode
+  ordinaryPriced?: boolean
+  variants?: ModelPricingPluginVariant[]
   billingDetails?: LegacyBillingDetails
 }> {
   const response = await api.post('/api/option/model_pricing/preview', request)
@@ -115,6 +127,8 @@ export async function previewModelPricing(request: {
   return {
     effective: response.data.data.effective,
     cacheWriteMode: response.data.data.cache_write_mode,
+    ordinaryPriced: response.data.data.ordinary_priced,
+    variants: response.data.data.plugin_variants,
     billingDetails: response.data.data.billing_details,
   }
 }
@@ -157,7 +171,7 @@ export async function invalidateModelPricing(client: QueryClient) {
 
 export async function saveModelPricing(changes: ModelPricingChange[]) {
   if (!changes.length) return
-  const res = await api.patch('/api/option/model_pricing', { changes })
+  const res = await api.post('/api/option/model_pricing', { changes })
   if (!res.data.success) {
     throw createServerError(res.data, t('Failed to save model pricing'))
   }
@@ -201,7 +215,10 @@ export function buildPricingChanges(
         Object.assign(pricing, { [key]: newValues[key] })
       }
     }
-    if (newValues['billing_setting.billing_mode'] === 'tiered_expr') {
+    if (
+      newValues['billing_setting.billing_mode'] === 'tiered_expr' &&
+      dirty.some((key) => key !== 'billing_setting.plugin_billing_expr')
+    ) {
       pricing['billing_setting.billing_mode'] = 'tiered_expr'
       pricing['billing_setting.billing_expr'] =
         newValues['billing_setting.billing_expr']

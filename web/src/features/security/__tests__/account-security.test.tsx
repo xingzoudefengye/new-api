@@ -26,8 +26,12 @@ import {
   within,
 } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import { createInstance } from 'i18next'
+import { I18nextProvider, initReactI18next } from 'react-i18next'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
+import en from '@/i18n/locales/en.json'
+import zh from '@/i18n/locales/zh.json'
 import { api } from '@/lib/api'
 import { STATUS_QUERY_KEY } from '@/lib/status-query'
 import { useAuthStore } from '@/stores/auth-store'
@@ -37,6 +41,7 @@ import { DeleteAccountDialog } from '../components/dialogs/delete-account-dialog
 import { EmailBindDialog } from '../components/dialogs/email-bind-dialog'
 import { TwoFABackupDialog } from '../components/dialogs/two-fa-backup-dialog'
 import { TwoFADisableDialog } from '../components/dialogs/two-fa-disable-dialog'
+import { TwoFASetupDialog } from '../components/dialogs/two-fa-setup-dialog'
 
 const { navigate } = vi.hoisted(() => ({ navigate: vi.fn() }))
 vi.mock('@tanstack/react-router', async (importOriginal) => ({
@@ -73,7 +78,7 @@ it('requires verification after username confirmation and cancels without deleti
       },
     },
   })
-  const remove = vi.spyOn(api, 'delete').mockResolvedValue({
+  const remove = vi.spyOn(api, 'post').mockResolvedValue({
     data: { success: true, data: {} },
   })
   const user = userEvent.setup()
@@ -131,6 +136,9 @@ it.each(['2fa', 'passkey'])(
       },
     })
     const post = vi.spyOn(api, 'post').mockImplementation(async (url) => {
+      if (url === '/api/user/self/close') {
+        return { data: { success: true, data: {} } }
+      }
       if (url === '/api/user/passkey/verify/begin') {
         return {
           data: {
@@ -154,9 +162,6 @@ it.each(['2fa', 'passkey'])(
         },
       }
     })
-    const remove = vi
-      .spyOn(api, 'delete')
-      .mockResolvedValue({ data: { success: true, data: {} } })
     const close = vi.fn()
     const user = userEvent.setup()
     render(
@@ -179,19 +184,24 @@ it.each(['2fa', 'passkey'])(
         '123456'
       )
     }
-    expect(remove).not.toHaveBeenCalled()
+    expect(post).not.toHaveBeenCalled()
     await user.click(screen.getByRole('button', { name: 'Verify' }))
     await waitFor(() =>
       expect(navigate).toHaveBeenCalledWith({ to: '/sign-in' })
     )
-    expect(remove).toHaveBeenCalledExactlyOnceWith(
-      '/api/user/self',
-      expect.objectContaining({
-        headers: { 'X-Security-Proof': 'delete-proof' },
-        singleUseAuthorization: true,
-        signal: expect.any(AbortSignal),
-      })
-    )
+    expect(
+      post.mock.calls.filter(([url]) => url === '/api/user/self/close')
+    ).toEqual([
+      [
+        '/api/user/self/close',
+        undefined,
+        expect.objectContaining({
+          headers: { 'X-Security-Proof': 'delete-proof' },
+          singleUseAuthorization: true,
+          signal: expect.any(AbortSignal),
+        }),
+      ],
+    ])
     expect(close).toHaveBeenCalledWith(false)
     expect(useAuthStore.getState().auth.user).toBeNull()
     expect(post.mock.calls.map(([url]) => url)).not.toContain(
@@ -215,24 +225,27 @@ it.each(['unmount', 'account change'])(
         },
       },
     })
-    vi.spyOn(api, 'post').mockResolvedValue({
-      data: {
-        success: true,
-        data: {
-          scope: 'account.delete',
-          method: 'password',
-          proof_token: 'delete-proof',
-          expires_at: Math.floor(Date.now() / 1000) + 60,
-        },
-      },
-    })
     const response = { data: { success: true, data: {} } }
     let resolveDeletion!: (result: typeof response) => void
-    const remove = vi.spyOn(api, 'delete').mockReturnValue(
+    const remove = vi.fn().mockReturnValue(
       new Promise<typeof response>((resolve) => {
         resolveDeletion = resolve
       })
     )
+    vi.spyOn(api, 'post').mockImplementation(async (url, _body, config) => {
+      if (url === '/api/user/self/close') return remove(config)
+      return {
+        data: {
+          success: true,
+          data: {
+            scope: 'account.delete',
+            method: 'password',
+            proof_token: 'delete-proof',
+            expires_at: Math.floor(Date.now() / 1000) + 60,
+          },
+        },
+      }
+    })
     const user = userEvent.setup()
     const view = render(
       <DeleteAccountDialog open username='user' onOpenChange={vi.fn()} />
@@ -258,7 +271,7 @@ it.each(['unmount', 'account change'])(
       )
       expect(screen.getByRole('textbox')).toHaveValue('')
     }
-    expect(remove.mock.calls[0][1]?.signal?.aborted).toBe(true)
+    expect(remove.mock.calls[0][0]?.signal?.aborted).toBe(true)
     await act(async () => resolveDeletion(response))
     expect(remove).toHaveBeenCalledOnce()
     expect(navigate).not.toHaveBeenCalled()
@@ -453,10 +466,14 @@ it('allows a common new password after verifying the current password once', asy
   render(
     <ChangePasswordDialog open username='user' onOpenChange={onOpenChange} />
   )
-  expect(screen.getByText('Use 8–128 characters.')).toBeVisible()
+  expect(screen.getByLabelText('New Password')).toHaveAccessibleDescription(
+    expect.stringContaining('8–128 characters')
+  )
   await user.type(screen.getByLabelText('Current Password'), 'current-password')
   await user.type(screen.getByLabelText('New Password'), 'password123')
   await user.type(screen.getByLabelText('Confirm New Password'), 'password123')
+  expect(screen.getByText('Easy to guess')).toBeVisible()
+  expect(screen.getByRole('status')).toHaveTextContent('Passwords match')
   await user.click(screen.getByRole('button', { name: 'Change Password' }))
   await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false))
   expect(get).toHaveBeenCalledWith(
@@ -483,6 +500,31 @@ it('allows a common new password after verifying the current password once', asy
       singleUseAuthorization: true,
     })
   )
+})
+
+it('shows a password confirmation mismatch once after a failed submit', async () => {
+  const put = vi.spyOn(api, 'put')
+  const user = userEvent.setup()
+  render(<ChangePasswordDialog open username='user' onOpenChange={vi.fn()} />)
+  await user.type(screen.getByLabelText('Current Password'), 'current-password')
+  await user.type(screen.getByLabelText('New Password'), 'account-password!42')
+  await user.type(
+    screen.getByLabelText('Confirm New Password'),
+    'account-password!43'
+  )
+  expect(screen.getAllByText('Passwords do not match')).toHaveLength(1)
+
+  await user.click(screen.getByRole('button', { name: 'Change Password' }))
+
+  const confirmation = screen.getByLabelText('Confirm New Password')
+  await waitFor(() =>
+    expect(confirmation).toHaveAttribute('aria-invalid', 'true')
+  )
+  expect(screen.getAllByText('Passwords do not match')).toHaveLength(1)
+  expect(confirmation).toHaveAccessibleDescription(
+    /^\s*Passwords do not match\s*$/
+  )
+  expect(put).not.toHaveBeenCalled()
 })
 
 it.each(['button', 'escape'])(
@@ -749,4 +791,72 @@ it('confirms both email addresses after identity verification and freezes the su
     { flow_token: 'email-flow', new_code: '123456', old_code: '654321' },
     expect.objectContaining({ singleUseAuthorization: true })
   )
+})
+
+it('translates the delete confirmation as a sentence and preserves the literal username on language change', async () => {
+  const i18n = createInstance()
+  await i18n.use(initReactI18next).init({
+    lng: 'zh',
+    fallbackLng: false,
+    nsSeparator: false,
+    resources: { en, zh },
+    interpolation: { escapeValue: false },
+  })
+  const username = 'admin <b>name</b>'
+  render(
+    <I18nextProvider i18n={i18n}>
+      <DeleteAccountDialog open username={username} onOpenChange={vi.fn()} />
+    </I18nextProvider>
+  )
+  expect(
+    screen.getByRole('textbox', { name: `输入 ${username} 以确认` })
+  ).toBeVisible()
+  await act(() => i18n.changeLanguage('en'))
+  expect(
+    screen.getByRole('textbox', { name: `Type ${username} to confirm` })
+  ).toBeVisible()
+  expect(screen.getByRole('button', { name: 'Delete Account' })).toBeDisabled()
+})
+
+it('shows complete translated 2FA step descriptions and updates every step on language change', async () => {
+  const i18n = createInstance()
+  await i18n.use(initReactI18next).init({
+    lng: 'zh',
+    fallbackLng: false,
+    nsSeparator: false,
+    resources: { en, zh },
+    interpolation: { escapeValue: false },
+  })
+  const user = userEvent.setup()
+  render(
+    <I18nextProvider i18n={i18n}>
+      <TwoFASetupDialog
+        open
+        setupData={{
+          secret: 'EXAMPLE',
+          qr_code_data: 'otpauth://totp/example',
+          backup_codes: ['EXAMPLE-CODE'],
+          flow_token: 'example-flow',
+          expires_at: 1234567890,
+        }}
+        loading={false}
+        initializing={false}
+        onCancel={vi.fn()}
+        onEnable={vi.fn()}
+      />
+    </I18nextProvider>
+  )
+  const descriptions = [
+    ['第 1 步，共 3 步：扫描二维码', 'Step 1 of 3: Scan QR Code'],
+    ['第 2 步，共 3 步：保存备份代码', 'Step 2 of 3: Save Backup Codes'],
+    ['第 3 步，共 3 步：验证设置', 'Step 3 of 3: Verify Setup'],
+  ]
+  for (const [chinese, english] of descriptions) {
+    await act(() => i18n.changeLanguage('zh'))
+    expect(screen.getByRole('dialog')).toHaveAccessibleDescription(chinese)
+    await act(() => i18n.changeLanguage('en'))
+    expect(screen.getByRole('dialog')).toHaveAccessibleDescription(english)
+    const next = screen.queryByRole('button', { name: 'Next' })
+    if (next) await user.click(next)
+  }
 })

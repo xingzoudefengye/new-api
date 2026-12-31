@@ -4,19 +4,92 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/jinzhu/copier"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestResponsesTokenCountMetaNoCopy(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		input string
+	}{
+		{"plain", `"hello"`},
+		{"escaped", `"a\nb\u4e2d"`},
+		{"empty", `[]`},
+		{"null", `null`},
+		{"mixed", `[{"role":"user","content":[
+            {"type":"input_text","text":"question"},
+            {"type":"input_image","image_url":"data:image/png;base64,AQID"},
+            {"type":"input_file","file_url":{"url":"https://example.com/report.pdf"}},
+            {"type":"input_image","image_url":{"url":"https://example.com/pic.png"}},
+            {"type":"input_file","file_url":"data:application/pdf;base64,AA=="}]},
+            {"role":"assistant","content":[{"type":"output_text","text":"answer"},{"type":"refusal","refusal":"no"}]}]`},
+		{"tools", `[{"type":"function_call","name":"lookup","arguments":"{\"a\":1}"},
+            {"type":"function_call_output","output":"done"},
+            {"type":"custom_tool_call","name":"edit","input":"patch"},
+            {"type":"custom_tool_call_output","output":[{"type":"input_text","text":"result"}]},
+            {"type":"local_shell_call_output","output":"ok"}]`},
+		{"unrecognized parts", `[{"content":[null,42,{"type":"input_text","text":false},{"type":"input_image","image_url":false}]}]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			limit := uint(17)
+			request := &dto.OpenAIResponsesRequest{Input: []byte(tc.input), MaxOutputTokens: &limit}
+			owned := request.GetTokenCountMeta()
+			parsed := request.ParseInput()
+			borrowed := request.GetTokenCountMetaNoCopy()
+			require.Equal(t, owned, borrowed)
+			assert.Equal(t, tc.input, string(request.Input))
+
+			attempt, err := common.DeepCopy(request)
+			require.NoError(t, err)
+			clear(attempt.Input)
+			assert.Equal(t, owned, borrowed)
+			assert.Equal(t, owned, request.GetTokenCountMetaNoCopy())
+
+			// After the last use of the borrowed metadata, only the two
+			// owning APIs must survive the caller reusing the input bytes.
+			clear(request.Input)
+			retry := &dto.OpenAIResponsesRequest{Input: []byte(tc.input), MaxOutputTokens: &limit}
+			assert.Equal(t, retry.GetTokenCountMeta(), owned)
+			assert.Equal(t, retry.ParseInput(), parsed)
+		})
+	}
+}
+
+func BenchmarkResponsesTokenCountMeta(b *testing.B) {
+	request := &dto.OpenAIResponsesRequest{Input: []byte(`[{"role":"user","content":[{"type":"input_text","text":"describe"},{"type":"input_image","image_url":"data:image/png;base64,` + strings.Repeat("A", 16<<20) + `"}]}]`)}
+	for _, tc := range []struct {
+		name string
+		read func() *types.TokenCountMeta
+	}{
+		{"owned", request.GetTokenCountMeta},
+		{"borrowed", request.GetTokenCountMetaNoCopy},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(len(request.Input)))
+			for b.Loop() {
+				_ = tc.read()
+			}
+		})
+	}
+}
 
 func TestRequestDeepCopyResponses(t *testing.T) {
 	t.Run("nil source", func(t *testing.T) {
@@ -194,7 +267,7 @@ func TestRequestDeepCopyOtherProtocols(t *testing.T) {
 			"metadata":{"user_id":"test"},"messages":[{"role":"user","content":"hello"}]
 		}`, func(clone *dto.ClaudeRequest) {
 			clone.Metadata[0] = '!'
-			clone.Tools.([]any)[0].(map[string]any)["input_schema"].(map[string]any)["type"] = "array"
+			clone.Tools.(json.RawMessage)[0] = '!'
 			clone.Messages[0].Content = "changed"
 			*clone.Temperature = 1
 		})
@@ -259,7 +332,8 @@ func TestRequestDeepCopyOtherProtocols(t *testing.T) {
 func assertRequestCloneIsolation[T any](t *testing.T, body string, mutate func(*T)) {
 	t.Helper()
 	var src, want T
-	require.NoError(t, common.UnmarshalJsonStr(body, &src))
+	input := []byte(body)
+	require.NoError(t, common.UnmarshalNoCopy(input, &src))
 	require.NoError(t, common.UnmarshalJsonStr(body, &want))
 	clone, err := common.DeepCopy(&src)
 	require.NoError(t, err)
@@ -271,9 +345,77 @@ func assertRequestCloneIsolation[T any](t *testing.T, body string, mutate func(*
 	assert.Equal(t, string(wantJSON), string(cloneJSON), "preserve the outbound JSON")
 	mutate(clone)
 	assert.Equal(t, want, src, "a channel attempt must not mutate the original request")
+	assert.Equal(t, body, string(input), "borrowed input must remain unchanged after attempt edits")
 	retry, err := common.DeepCopy(&src)
 	require.NoError(t, err)
 	assert.Equal(t, &want, retry)
+}
+
+func TestBorrowedResponsesRequestRetryBodies(t *testing.T) {
+	previous := common.GetDiskCacheConfig()
+	t.Cleanup(func() { common.SetDiskCacheConfig(previous) })
+	settings := model_setting.GetGlobalSettings()
+	previousPassthrough := settings.PassThroughRequestEnabled
+	settings.PassThroughRequestEnabled = false
+	t.Cleanup(func() { settings.PassThroughRequestEnabled = previousPassthrough })
+	for _, disk := range []bool{false, true} {
+		t.Run(fmt.Sprintf("disk=%t", disk), func(t *testing.T) {
+			common.SetDiskCacheConfig(common.DiskCacheConfig{Enabled: disk, ThresholdMB: 0, MaxSizeMB: 16, Path: t.TempDir()})
+			const original = `{"model":"client-model","input":"original input","metadata":{"key":"original"}}`
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(original))
+			c.Request.Header.Set("Content-Type", "application/json")
+			t.Cleanup(func() { common.CleanupBodyStorage(c) })
+			common.SetContextKey(c, constant.ContextKeyOriginalModel, "client-model")
+			common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeOpenAI)
+			req, err := helper.GetAndValidateResponsesRequest(c)
+			require.NoError(t, err)
+			info := relaycommon.GenRelayInfoResponses(c, req)
+			var attempts []common.ReplayableBody
+			for _, model := range []string{"first-channel", "retry-channel"} {
+				c.Set("model_mapping", fmt.Sprintf(`{"client-model":%q}`, model))
+				common.SetContextKey(c, constant.ContextKeyChannelParamOverride, map[string]any{
+					"operations": []any{
+						map[string]any{"path": "input", "mode": "set", "value": model + " input"},
+						map[string]any{"path": "metadata.key", "mode": "set", "value": model},
+					},
+				})
+				_, body, closer, apiErr := PrepareResponsesRequest(c, info, req)
+				require.Nil(t, apiErr)
+				t.Cleanup(func() { require.NoError(t, closer.Close()) })
+				attempts = append(attempts, body)
+			}
+			originalStorage, err := common.GetBodyStorage(c)
+			require.NoError(t, err)
+			originalBytes, err := originalStorage.Bytes()
+			require.NoError(t, err)
+			assert.Equal(t, original, string(originalBytes))
+			common.CleanupBodyStorage(c)
+			const replacement = `{"model":"replacement-model","input":"replacement input"}`
+			storage, err := common.CreateBodyStorage([]byte(replacement))
+			require.NoError(t, err)
+			c.Set(common.KeyBodyStorage, storage)
+			for i, model := range []string{"first-channel", "retry-channel"} {
+				reader, err := attempts[i].NewReader()
+				require.NoError(t, err)
+				wire, err := io.ReadAll(reader)
+				require.NoError(t, err)
+				require.NoError(t, reader.Close())
+				var got dto.OpenAIResponsesRequest
+				require.NoError(t, common.Unmarshal(wire, &got))
+				assert.Equal(t, model, got.Model)
+				assert.JSONEq(t, fmt.Sprintf(`%q`, model+" input"), string(got.Input))
+				assert.JSONEq(t, fmt.Sprintf(`{"key":%q}`, model), string(got.Metadata))
+			}
+			assert.Equal(t, "client-model", info.OriginModelName)
+			assert.Equal(t, json.RawMessage(`"original input"`), req.Input)
+			assert.Equal(t, json.RawMessage(`{"key":"original"}`), req.Metadata)
+			next, err := helper.GetAndValidateResponsesRequest(c)
+			require.NoError(t, err)
+			assert.Equal(t, "replacement-model", next.Model)
+			assert.Equal(t, json.RawMessage(`"replacement input"`), next.Input)
+		})
+	}
 }
 
 func BenchmarkRequestDeepCopy(b *testing.B) {

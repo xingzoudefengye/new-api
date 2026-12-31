@@ -2,7 +2,6 @@ package controller
 
 import (
 	"context"
-	"fmt"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -12,21 +11,43 @@ import (
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 )
 
-// RegisterScheduledSystemTasks wires the periodic channel test, upstream model
-// update, and async task polling (Midjourney / Suno / video) jobs into the
-// system task framework so a DB lease dedups execution across multiple master
-// instances and each run is recorded as one task row. Call this before
-// service.StartSystemTaskRunner.
+// RegisterScheduledSystemTasks wires the periodic channel test, balance update,
+// upstream model update, async task polling (Midjourney / Suno / video) and
+// task history cleanup jobs into the system task framework so a DB lease
+// dedups execution across multiple master instances and each run is recorded
+// as one task row. Call this before service.StartSystemTaskRunner.
 func RegisterScheduledSystemTasks() {
 	service.RegisterSystemTaskHandler(channelTestHandler{})
+	service.RegisterSystemTaskHandler(channelBalanceHandler{})
 	service.RegisterSystemTaskHandler(modelUpdateHandler{})
 	service.RegisterSystemTaskHandler(midjourneyPollHandler{})
 	service.RegisterSystemTaskHandler(asyncTaskPollHandler{})
+	service.RegisterSystemTaskHandler(systemTaskCleanupHandler{})
 }
 
-// channelTestHandler runs the scheduled "test all channels" job. Enablement and
-// cadence still come from the monitor settings; only the execution path moved
-// into the system task runner.
+// systemTaskCleanupHandler deletes, once a day, the finished system tasks
+// older than the configured retention.
+type systemTaskCleanupHandler struct{}
+
+func (systemTaskCleanupHandler) Type() string { return model.SystemTaskTypeCleanup }
+
+func (systemTaskCleanupHandler) Enabled() bool { return true }
+
+func (systemTaskCleanupHandler) Interval() time.Duration { return 24 * time.Hour }
+
+func (systemTaskCleanupHandler) NewPayload() any { return nil }
+
+func (systemTaskCleanupHandler) Run(ctx context.Context, task *model.SystemTask, runnerID string) {
+	days := max(operation_setting.GetSystemTaskSetting().RetentionDays, 1)
+	deleted, err := model.DeleteFinishedSystemTasks(ctx, common.GetTimestamp()-int64(days)*24*60*60)
+	status := model.SystemTaskStatusSucceeded
+	if err != nil {
+		status = model.SystemTaskStatusFailed
+	}
+	finishSystemTaskHandler(task, runnerID, status, map[string]int64{"deleted_count": deleted}, err)
+}
+
+// Inspection, recovery and manual tests share a task type and its cluster-wide lock.
 type channelTestHandler struct{}
 
 func (channelTestHandler) Type() string { return model.SystemTaskTypeChannelTest }
@@ -35,24 +56,52 @@ func (channelTestHandler) Enabled() bool {
 	return operation_setting.GetMonitorSetting().AutoTestChannelEnabled
 }
 
-func (channelTestHandler) Interval() time.Duration {
-	minutes := operation_setting.GetMonitorSetting().AutoTestChannelMinutes
-	if minutes <= 0 {
-		minutes = 10
-	}
-	return time.Duration(minutes * float64(time.Minute))
+type channelTestTaskPayload struct {
+	Mode    string `json:"mode,omitempty"`
+	Notify  bool   `json:"notify,omitempty"`
+	Inspect bool   `json:"inspect,omitempty"`
+	Recover bool   `json:"recover,omitempty"`
+	// Preserve the other clock when only one group runs. An older task or a
+	// manual bulk test has neither flag and counts as a full round.
+	LastInspection int64 `json:"last_inspection,omitempty"`
+	LastRecovery   int64 `json:"last_recovery,omitempty"`
 }
 
-func (channelTestHandler) NewPayload() any { return nil }
+func (channelTestHandler) NextRun(latest *model.SystemTask, now int64) (any, bool) {
+	next, due := nextChannelTest(operation_setting.GetMonitorSetting(), latest, now)
+	if next.Recover && !next.Inspect {
+		// During a rolling upgrade older runners only understand Mode. Never
+		// let a frequent recovery pass trigger a full inspection on one.
+		next.Mode = operation_setting.ChannelTestModePassiveRecovery
+	}
+	return next, due
+}
 
-// channelTestTaskPayload controls one channel_test run. A nil/empty payload is a
-// scheduled run, which uses the configured monitor ChannelTestMode and does not
-// notify. A manual "test all channels" trigger sets Mode=scheduled_all and
-// Notify=true to reproduce the legacy manual behavior (test every channel and
-// notify root on completion).
-type channelTestTaskPayload struct {
-	Mode   string `json:"mode,omitempty"`
-	Notify bool   `json:"notify,omitempty"`
+func nextChannelTest(settings *operation_setting.MonitorSetting, latest *model.SystemTask, now int64) (channelTestTaskPayload, bool) {
+	next := channelTestTaskPayload{Mode: settings.ChannelTestMode}
+	if latest != nil {
+		var previous channelTestTaskPayload
+		var result struct {
+			StartedAt int64 `json:"started_at"`
+		}
+		// Legacy, interrupted and failed runs may only have a creation time.
+		if err := common.UnmarshalJsonStr(latest.Result, &result); err != nil || result.StartedAt <= 0 {
+			result.StartedAt = latest.CreatedAt
+		}
+		next.LastInspection, next.LastRecovery = result.StartedAt, result.StartedAt
+		if err := latest.DecodePayload(&previous); err == nil {
+			if previous.Recover && !previous.Inspect {
+				next.LastInspection = previous.LastInspection
+			}
+			if previous.Inspect && !previous.Recover {
+				next.LastRecovery = previous.LastRecovery
+			}
+		}
+	}
+	next.Inspect = settings.ChannelTestMode != operation_setting.ChannelTestModePassiveRecovery &&
+		(next.LastInspection == 0 || float64(now-next.LastInspection) >= settings.AutoTestChannelMinutes*60)
+	next.Recover = next.LastRecovery == 0 || float64(now-next.LastRecovery) >= settings.ChannelRecoveryMinutes*60
+	return next, next.Inspect || next.Recover
 }
 
 func (channelTestHandler) Run(ctx context.Context, task *model.SystemTask, runnerID string) {
@@ -61,9 +110,37 @@ func (channelTestHandler) Run(ctx context.Context, task *model.SystemTask, runne
 		finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusFailed, nil, err)
 		return
 	}
-	summary, err := runChannelTestTask(ctx, payload.Mode, payload.Notify, service.NewSystemTaskProgressReporter(task, runnerID))
+	startedAt := common.GetTimestamp()
+	summary, err := runChannelTestTask(ctx, payload, service.NewSystemTaskProgressReporter(task, runnerID))
+	summary.StartedAt = startedAt
 	if err != nil {
-		finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusFailed, nil, err)
+		finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusFailed, summary, err)
+		return
+	}
+	finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusSucceeded, summary, nil)
+}
+
+// channelBalanceHandler runs an update of all balances, queued by an
+// administrator or every CHANNEL_UPDATE_FREQUENCY minutes when that is set.
+// Its progress is the task's state, so every node can show it.
+type channelBalanceHandler struct{}
+
+func (channelBalanceHandler) Type() string { return model.SystemTaskTypeChannelBalance }
+
+func (channelBalanceHandler) Enabled() bool {
+	return common.GetEnvOrDefault("CHANNEL_UPDATE_FREQUENCY", 0) > 0
+}
+
+func (channelBalanceHandler) Interval() time.Duration {
+	return time.Duration(common.GetEnvOrDefault("CHANNEL_UPDATE_FREQUENCY", 0)) * time.Minute
+}
+
+func (channelBalanceHandler) NewPayload() any { return nil }
+
+func (channelBalanceHandler) Run(ctx context.Context, task *model.SystemTask, runnerID string) {
+	summary, err := updateAllChannelsBalance(ctx, service.NewSystemTaskProgressReporter(task, runnerID))
+	if err != nil {
+		finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusFailed, summary, err)
 		return
 	}
 	finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusSucceeded, summary, nil)
@@ -158,6 +235,6 @@ func finishSystemTaskHandler(task *model.SystemTask, runnerID string, status mod
 		errorMessage = runErr.Error()
 	}
 	if err := model.FinishSystemTask(task.TaskID, runnerID, status, result, errorMessage); err != nil {
-		common.SysLog(fmt.Sprintf("system task %s failed to persist result: %v", task.TaskID, err))
+		common.SysLog(common.LogText("system task %s failed to persist result: %v", task.TaskID, err))
 	}
 }

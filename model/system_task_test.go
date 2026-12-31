@@ -1,6 +1,8 @@
 package model
 
 import (
+	"context"
+	"fmt"
 	"os"
 	"testing"
 
@@ -15,46 +17,89 @@ import (
 	"gorm.io/gorm/schema"
 )
 
+// useSystemTaskMatrixDB points DB at a fresh system_tasks table on dialect,
+// skipping MySQL and PostgreSQL unless TEST_MYSQL_DSN / TEST_POSTGRES_DSN are set.
+func useSystemTaskMatrixDB(t *testing.T, dialect string) *gorm.DB {
+	t.Helper()
+	var dialector gorm.Dialector
+	switch dialect {
+	case "sqlite":
+		dialector = sqlite.Open(":memory:")
+	case "mysql":
+		dsn := os.Getenv("TEST_MYSQL_DSN")
+		if dsn == "" {
+			t.Skip("TEST_MYSQL_DSN is not configured")
+		}
+		dialector = mysql.Open(dsn)
+	case "postgres":
+		dsn := os.Getenv("TEST_POSTGRES_DSN")
+		if dsn == "" {
+			t.Skip("TEST_POSTGRES_DSN is not configured")
+		}
+		dialector = postgres.Open(dsn)
+	}
+	db, err := gorm.Open(dialector, &gorm.Config{NamingStrategy: schema.NamingStrategy{TablePrefix: "history_test_"}})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+	previousDB := DB
+	DB = db
+	t.Cleanup(func() {
+		DB = previousDB
+		require.NoError(t, db.Migrator().DropTable(&SystemTask{}))
+		require.NoError(t, sqlDB.Close())
+	})
+	require.NoError(t, db.AutoMigrate(&SystemTask{}))
+	var version string
+	versionQuery := "SELECT version()"
+	if dialect == "sqlite" {
+		versionQuery = "SELECT sqlite_version()"
+	}
+	require.NoError(t, db.Raw(versionQuery).Scan(&version).Error)
+	t.Logf("database version: %s", version)
+	return db
+}
+
+func TestPlannedSystemTaskDatabaseMatrix(t *testing.T) {
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			db := useSystemTaskMatrixDB(t, dialect)
+			const kind = SystemTaskTypeChannelTest
+			require.NoError(t, CreatePlannedSystemTask(kind, nil, nil))
+			first, err := GetActiveSystemTask(kind)
+			require.NoError(t, err)
+			require.NotNil(t, first)
+			require.NoError(t, db.Model(first).Updates(map[string]any{
+				"status": SystemTaskStatusSucceeded, "active_key": nil,
+			}).Error)
+
+			// A second node finishes both checks after this node took its
+			// snapshot but before it enqueues a recovery-only run.
+			combined := SystemTask{TaskID: "combined", Type: kind, Status: SystemTaskStatusSucceeded, Result: `{"started_at":1300}`}
+			require.NoError(t, db.Create(&combined).Error)
+			stale := map[string]any{"recover": true, "last_inspection": 1000}
+			require.ErrorIs(t, CreatePlannedSystemTask(kind, stale, first), ErrSystemTaskPlanStale)
+			require.ErrorIs(t, CreatePlannedSystemTask(kind, stale, nil), ErrSystemTaskPlanStale)
+			latest, err := GetLatestSystemTask(kind)
+			require.NoError(t, err)
+			require.NotNil(t, latest)
+			assert.Equal(t, combined.ID, latest.ID)
+
+			fresh := map[string]any{"recover": true, "last_inspection": 1300}
+			require.NoError(t, CreatePlannedSystemTask(kind, fresh, latest))
+			active, err := GetActiveSystemTask(kind)
+			require.NoError(t, err)
+			require.NotNil(t, active)
+			assert.JSONEq(t, `{"recover":true,"last_inspection":1300}`, active.Payload)
+		})
+	}
+}
+
 func TestSystemTaskHistoryDatabaseMatrix(t *testing.T) {
 	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
 		t.Run(dialect, func(t *testing.T) {
-			var dialector gorm.Dialector
-			switch dialect {
-			case "sqlite":
-				dialector = sqlite.Open(":memory:")
-			case "mysql":
-				dsn := os.Getenv("TEST_MYSQL_DSN")
-				if dsn == "" {
-					t.Skip("TEST_MYSQL_DSN is not configured")
-				}
-				dialector = mysql.Open(dsn)
-			case "postgres":
-				dsn := os.Getenv("TEST_POSTGRES_DSN")
-				if dsn == "" {
-					t.Skip("TEST_POSTGRES_DSN is not configured")
-				}
-				dialector = postgres.Open(dsn)
-			}
-			db, err := gorm.Open(dialector, &gorm.Config{NamingStrategy: schema.NamingStrategy{TablePrefix: "history_test_"}})
-			require.NoError(t, err)
-			sqlDB, err := db.DB()
-			require.NoError(t, err)
-			sqlDB.SetMaxOpenConns(1)
-			previousDB := DB
-			DB = db
-			t.Cleanup(func() {
-				DB = previousDB
-				require.NoError(t, db.Migrator().DropTable(&SystemTask{}))
-				require.NoError(t, sqlDB.Close())
-			})
-			require.NoError(t, db.AutoMigrate(&SystemTask{}))
-			var version string
-			versionQuery := "SELECT version()"
-			if dialect == "sqlite" {
-				versionQuery = "SELECT sqlite_version()"
-			}
-			require.NoError(t, db.Raw(versionQuery).Scan(&version).Error)
-			t.Logf("database version: %s", version)
+			db := useSystemTaskMatrixDB(t, dialect)
 
 			tasks := []SystemTask{
 				{TaskID: "model-failed-old", Type: SystemTaskTypeModelUpdate, Status: SystemTaskStatusFailed},
@@ -114,6 +159,45 @@ func TestSystemTaskHistoryDatabaseMatrix(t *testing.T) {
 			deleted, err = DeleteSystemTaskHistory(SystemTaskFilter{})
 			require.NoError(t, err)
 			assert.Zero(t, deleted, "repeated cleanup preserves the scheduler's latest runs")
+		})
+	}
+}
+
+// The daily cleanup deletes finished rows older than the retention in
+// batches, and keeps active rows, newer rows and the newest row of each type.
+func TestDeleteFinishedSystemTasksDatabaseMatrix(t *testing.T) {
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			db := useSystemTaskMatrixDB(t, dialect)
+			const cutoff int64 = 1_000_000
+			old := make([]SystemTask, systemTaskCleanupBatchSize+1)
+			for i := range old {
+				old[i] = SystemTask{TaskID: fmt.Sprintf("sync-old-%d", i), Type: SyncTaskType(SyncTopicChannels), Status: SystemTaskStatusSucceeded, CreatedAt: 10, UpdatedAt: cutoff - 1}
+			}
+			require.NoError(t, db.CreateInBatches(&old, 200).Error)
+			kept := []SystemTask{
+				{TaskID: "test-old-pending", Type: SystemTaskTypeChannelTest, Status: SystemTaskStatusPending, CreatedAt: 10, UpdatedAt: 10},
+				{TaskID: "test-old-running", Type: SystemTaskTypeChannelTest, Status: SystemTaskStatusRunning, CreatedAt: 10, UpdatedAt: 10},
+				{TaskID: "sync-at-cutoff", Type: SyncTaskType(SyncTopicChannels), Status: SystemTaskStatusSucceeded, CreatedAt: 10, UpdatedAt: cutoff},
+				{TaskID: "sync-newest", Type: SyncTaskType(SyncTopicChannels), Status: SystemTaskStatusFailed, CreatedAt: 10, UpdatedAt: 10},
+				{TaskID: "log-newest", Type: SystemTaskTypeLogCleanup, Status: SystemTaskStatusFailed, CreatedAt: 10, UpdatedAt: 10},
+			}
+			deletedRows := []SystemTask{
+				{TaskID: "log-old-failed", Type: SystemTaskTypeLogCleanup, Status: SystemTaskStatusFailed, CreatedAt: 10, UpdatedAt: 10},
+			}
+			require.NoError(t, db.Create(&deletedRows).Error)
+			require.NoError(t, db.Create(&kept).Error)
+
+			deleted, err := DeleteFinishedSystemTasks(context.Background(), cutoff)
+			require.NoError(t, err)
+			assert.EqualValues(t, len(old)+len(deletedRows), deleted)
+			var remaining []string
+			require.NoError(t, db.Model(&SystemTask{}).Order("id").Pluck("task_id", &remaining).Error)
+			assert.Equal(t, []string{"test-old-pending", "test-old-running", "sync-at-cutoff", "sync-newest", "log-newest"}, remaining)
+
+			deleted, err = DeleteFinishedSystemTasks(context.Background(), cutoff)
+			require.NoError(t, err)
+			assert.Zero(t, deleted)
 		})
 	}
 }
@@ -279,6 +363,47 @@ func TestExpireStaleSystemTaskLockFailsOldRunAndAllowsNewRun(t *testing.T) {
 	second, err := CreateSystemTask(SystemTaskTypeLogCleanup, nil, nil)
 	require.NoError(t, err)
 	require.NotEqual(t, first.TaskID, second.TaskID)
+}
+
+// A running task with no lock row is failed so its type can be scheduled again; a locked or just-claimed one keeps running.
+func TestExpireStaleSystemTaskLocksFailsLocklessRunDatabaseMatrix(t *testing.T) {
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			db := useSystemTaskMatrixDB(t, dialect)
+			require.NoError(t, db.AutoMigrate(&SystemTaskLock{}))
+			t.Cleanup(func() {
+				require.NoError(t, db.Migrator().DropTable(&SystemTaskLock{}))
+			})
+			now := common.GetTimestamp()
+			stale := now - systemTaskLocklessGraceSeconds - 1
+			orphanType := SystemTaskTypeAsyncTaskPoll
+			require.NoError(t, db.Create(&[]SystemTask{
+				{TaskID: "orphan", Type: orphanType, Status: SystemTaskStatusRunning, ActiveKey: &orphanType, UpdatedAt: stale},
+				{TaskID: "locked", Type: SystemTaskTypeChannelTest, Status: SystemTaskStatusRunning, UpdatedAt: stale},
+				{TaskID: "claimed", Type: SystemTaskTypeModelUpdate, Status: SystemTaskStatusRunning, UpdatedAt: now},
+			}).Error)
+			require.NoError(t, db.Create(&SystemTaskLock{Type: SystemTaskTypeChannelTest, TaskID: "locked", LockedUntil: now + 60}).Error)
+
+			require.NoError(t, ExpireStaleSystemTaskLocks(now))
+
+			orphan, err := GetSystemTaskByTaskID("orphan")
+			require.NoError(t, err)
+			require.NotNil(t, orphan)
+			assert.Equal(t, SystemTaskStatusFailed, orphan.Status)
+			assert.Equal(t, "task lease expired", orphan.Error)
+			assert.Nil(t, orphan.ActiveKey)
+
+			for _, taskID := range []string{"locked", "claimed"} {
+				kept, err := GetSystemTaskByTaskID(taskID)
+				require.NoError(t, err)
+				require.NotNil(t, kept)
+				assert.Equal(t, SystemTaskStatusRunning, kept.Status, taskID)
+			}
+
+			_, err = CreateSystemTask(orphanType, nil, nil)
+			require.NoError(t, err)
+		})
+	}
 }
 
 func TestFindEarliestPendingSystemTasks(t *testing.T) {

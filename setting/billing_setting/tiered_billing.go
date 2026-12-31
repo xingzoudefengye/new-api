@@ -7,11 +7,8 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
-	relaycommon "github.com/QuantumNous/new-api/relay/common"
-	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/samber/lo"
@@ -23,7 +20,14 @@ const (
 	BillingModeField        = "billing_mode"
 	BillingExprField        = "billing_expr"
 	PluginBillingExprOption = "billing_setting.plugin_billing_expr"
-	maxTaskExprSmokeTests   = 64
+
+	TaskSourcePlugin      = "plugin"
+	TaskSourceModel       = "model"
+	TaskSourcePerCall     = "per_call"
+	TaskSourceRatio       = "ratio"
+	TaskPriceMissing      = "unconfigured"
+	TaskPriceIncompatible = "incompatible"
+	maxTaskExprSmokeTests = 64
 )
 
 // BillingSetting is managed by config.GlobalConfig.Register.
@@ -104,31 +108,102 @@ func GetPluginBillingExpr(pluginKey, model string) (string, bool) {
 	return expression, ok
 }
 
-// ResolveTaskBillingExpr selects the executing plugin's override before the
-// model expression, retaining the model alias fallback and explicit modes.
-func ResolveTaskBillingExpr(pluginKey, model, mappedModel string) (string, bool) {
+// PriceConfig is the effective pricing state of one model for one provider.
+// A present zero price is distinct from an absent rate. Drafts and live settings
+// use the same selection rules without publishing a draft to the relay.
+type PriceConfig struct {
+	Model                              string
+	Override, Expression               string
+	HasOverride, Tiered, HasExpression bool
+	PerCall, Ratio                     bool
+}
+
+func CurrentPrice(model, pluginKey string) PriceConfig {
+	price := PriceConfig{Model: model, Tiered: GetBillingMode(model) == BillingModeTieredExpr}
 	if pluginKey != "" {
-		if expr, ok := GetPluginBillingExpr(pluginKey, model); ok {
-			return expr, true
+		price.Override, price.HasOverride = GetPluginBillingExpr(pluginKey, model)
+	}
+	if price.Tiered {
+		price.Expression, price.HasExpression = GetBillingExpr(model)
+	} else {
+		_, price.PerCall = ratio_setting.GetModelPrice(model, false)
+		_, price.Ratio, _ = ratio_setting.GetModelRatio(model)
+	}
+	return price
+}
+
+func (p PriceConfig) Ordinary() bool {
+	if !p.Tiered {
+		return p.PerCall || p.Ratio
+	}
+	return p.HasExpression && strings.TrimSpace(p.Expression) != "" && !billingexpr.UsedVars(p.Expression)["u"]
+}
+
+type TaskPrice struct {
+	Model, Source, Expression string
+	HasExpression, Tiered     bool
+}
+
+// TaskPrice selects the executing provider's price first, including a mapped
+// target's override before the public name's model price. An explicit tiered
+// mode on the public name blocks fallback even if its expression is missing.
+func (p PriceConfig) TaskPrice(mapped PriceConfig, relaysModel bool) TaskPrice {
+	for _, config := range [...]PriceConfig{p, mapped} {
+		if config.HasOverride {
+			return TaskPrice{Model: config.Model, Source: TaskSourcePlugin, Tiered: true, HasExpression: true, Expression: config.Override}
 		}
-		if mappedModel != "" && mappedModel != model {
-			if expr, ok := GetPluginBillingExpr(pluginKey, mappedModel); ok {
-				return expr, true
-			}
-		}
 	}
-	if GetBillingMode(model) == BillingModeTieredExpr {
-		return GetBillingExpr(model)
+	if p.Tiered {
+		return TaskPrice{Model: p.Model, Source: TaskSourceModel, Tiered: true, HasExpression: p.HasExpression, Expression: p.Expression}
 	}
-	if mappedModel != "" && mappedModel != model && GetBillingMode(mappedModel) == BillingModeTieredExpr {
-		expression, ok := GetBillingExpr(mappedModel)
-		return expression, ok && strings.TrimSpace(expression) != ""
+	if mapped.Tiered && mapped.HasExpression && strings.TrimSpace(mapped.Expression) != "" {
+		return TaskPrice{Model: mapped.Model, Source: TaskSourceModel, Tiered: true, HasExpression: true, Expression: mapped.Expression}
 	}
-	return "", false
+	price := TaskPrice{Model: p.Model}
+	if _, fallback := ratio_setting.GetDefaultModelPriceMap()[p.Model]; p.PerCall || fallback {
+		price.Source = TaskSourcePerCall
+	} else if p.Ratio && !relaysModel {
+		price.Source = TaskSourceRatio
+	}
+	return price
+}
+
+func ResolveTaskPrice(pluginKey, model, mappedModel string, relaysModel bool) TaskPrice {
+	price := CurrentPrice(model, pluginKey)
+	var mapped PriceConfig
+	if !price.HasOverride && mappedModel != "" && mappedModel != model {
+		mapped = CurrentPrice(mappedModel, pluginKey)
+	}
+	return price.TaskPrice(mapped, relaysModel)
+}
+
+func ResolveTaskBillingExpr(pluginKey, model, mappedModel string) (expression string, overridden, ok bool) {
+	price := ResolveTaskPrice(pluginKey, model, mappedModel, false)
+	return price.Expression, price.Source == TaskSourcePlugin, price.HasExpression
+}
+
+// Issue distinguishes a missing task price from a price that names fields
+// unavailable to this provider. A legacy price without u() needs no schema.
+func (price TaskPrice) Issue(relaysModel bool, schema map[string]jsplugin.UsageFieldSchema) string {
+	if price.Source == "" {
+		return TaskPriceMissing
+	}
+	if !price.Tiered {
+		return ""
+	}
+	if !price.HasExpression || !TaskPriceExpr(price.Expression, price.Source == TaskSourcePlugin, relaysModel) || billingexpr.UsesFixedPricing(price.Expression) {
+		return TaskPriceMissing
+	}
+	if !TaskExprCompatible(price.Expression, schema) {
+		return TaskPriceIncompatible
+	}
+	return ""
 }
 
 // TaskExprCompatible checks the schema contract even for usage references in
-// branches that the current request would not evaluate.
+// branches that the current request would not evaluate. Chat request
+// quantities never price a task: tasks have none, so token counts would read 0
+// and image_count 1.
 func TaskExprCompatible(expression string, schema map[string]jsplugin.UsageFieldSchema) bool {
 	if strings.TrimSpace(expression) == "" {
 		return false
@@ -141,7 +216,18 @@ func TaskExprCompatible(expression string, schema map[string]jsplugin.UsageField
 			return false
 		}
 	}
-	return !billingexpr.UsesFixedPricing(expression)
+	return !billingexpr.UsesFixedPricing(expression) && !billingexpr.UsesChatQuantities(expression)
+}
+
+// TaskPriceExpr reports whether expression can be a plugin's task price. An
+// expression reading chat request quantities cannot. A plugin's own price
+// always is one; a model-level expression without u() is the chat price of a
+// model the plugin also relays, so that plugin's tasks need their own price.
+func TaskPriceExpr(expression string, overridden, relaysModel bool) bool {
+	if billingexpr.UsesChatQuantities(expression) {
+		return false
+	}
+	return overridden || !relaysModel || billingexpr.UsedVars(expression)["u"]
 }
 
 func GetBuiltinBillingExprCopy() map[string]string {
@@ -238,6 +324,9 @@ func SmokeTestTaskExpr(exprStr string, schema map[string]jsplugin.UsageFieldSche
 	if billingexpr.UsesFixedPricing(exprStr) {
 		return fmt.Errorf("fixed pricing is not supported for task usage expressions")
 	}
+	if billingexpr.UsesChatQuantities(exprStr) {
+		return fmt.Errorf("task usage expressions cannot read chat request quantities such as token counts or image_count")
+	}
 	for key := range billingexpr.UsedUsageKeys(exprStr) {
 		if _, declared := schema[key]; !declared {
 			return fmt.Errorf("usage key %q is not declared by the task plugin", key)
@@ -286,16 +375,9 @@ func taskUsageSmokeVectors(schema map[string]jsplugin.UsageFieldSchema) []map[st
 			dimensions = append(dimensions, usageSmokeDimension{name: name, values: []any{false, true}})
 			continue
 		}
-		limit := relaycommon.MaxTaskDurationSeconds
-		if field.Unit == "count" {
-			limit = dto.MaxImageN
-		}
-		if field.Unit == "token" || field.Unit == "credit" {
-			limit = common.MaxQuota
-		}
 		dimensions = append(dimensions, usageSmokeDimension{
 			name:   name,
-			values: []any{float64(0), float64(1), float64(limit)},
+			values: []any{float64(0), float64(1), float64(field.NumberLimit())},
 		})
 	}
 

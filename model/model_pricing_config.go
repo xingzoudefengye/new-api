@@ -34,14 +34,20 @@ type ModelPricingChange struct {
 
 type ModelPricingEntry struct {
 	ModelPricingDescription
-	PluginVariants []ModelPricingPluginVariant          `json:"plugin_variants,omitempty"`
-	ModelName      string                               `json:"model_name"`
-	Version        string                               `json:"version"`
-	Configured     PricingValues                        `json:"configured"`
-	UsageSchema    map[string]jsplugin.UsageFieldSchema `json:"usage_schema,omitempty"`
+	OrdinaryChannelIDs []int                                `json:"ordinary_channel_ids"`
+	OrdinaryPriced     bool                                 `json:"ordinary_priced"`
+	PluginVariants     []ModelPricingPluginVariant          `json:"plugin_variants,omitempty"`
+	ModelName          string                               `json:"model_name"`
+	Version            string                               `json:"version"`
+	Configured         PricingValues                        `json:"configured"`
+	UsageSchema        map[string]jsplugin.UsageFieldSchema `json:"usage_schema,omitempty"`
 }
 
 type ModelPricingPluginVariant struct {
+	ChannelIDs    []int                                `json:"channel_ids"`
+	PriceSource   string                               `json:"price_source"`
+	PriceModel    string                               `json:"price_model"`
+	Issue         string                               `json:"issue,omitempty"`
 	PluginKey     string                               `json:"plugin_key"`
 	PluginName    string                               `json:"plugin_name"`
 	Icon          string                               `json:"icon,omitempty"`
@@ -50,7 +56,10 @@ type ModelPricingPluginVariant struct {
 	Configured    string                               `json:"configured"`
 	Effective     string                               `json:"effective"`
 	Compatible    bool                                 `json:"compatible"`
-	Stale         bool                                 `json:"stale,omitempty"`
+	// Relay reports that the plugin also relays the model, so a model-level
+	// price prices its tasks only per call or with u().
+	Relay bool `json:"relay,omitempty"`
+	Stale bool `json:"stale,omitempty"`
 }
 
 type ModelPricingSnapshot struct {
@@ -225,9 +234,99 @@ func effectiveModelPricing(values map[string]map[string]any, name string) Pricin
 	return result
 }
 
+func pricingConfig(name, key string, effective PricingValues) billing_setting.PriceConfig {
+	price := billing_setting.PriceConfig{Model: name, Tiered: effective["billing_setting.billing_mode"] == billing_setting.BillingModeTieredExpr}
+	price.Expression, price.HasExpression = effective["billing_setting.billing_expr"].(string)
+	overrides, _ := effective[billing_setting.PluginBillingExprOption].(map[string]any)
+	price.Override, price.HasOverride = overrides[key].(string)
+	_, price.PerCall = effective["ModelPrice"]
+	_, price.Ratio = effective["ModelRatio"]
+	return price
+}
+
+func modelPricingEntry(values map[string]map[string]any, g *jsplugin.RoutingGeneration, name string, scope *priceScope) ModelPricingEntry {
+	configured := modelPricingValues(values, name)
+	effective := effectiveModelPricing(values, name)
+	entry := ModelPricingEntry{
+		ModelName:               name,
+		Version:                 ModelPricingVersion(configured),
+		Configured:              configured,
+		ModelPricingDescription: ModelPricingDescription{Effective: effective},
+		OrdinaryChannelIDs:      []int{},
+		OrdinaryPriced:          pricingConfig(name, "", effective).Ordinary(),
+	}
+	entry.CacheWriteMode = ResolveCacheWriteMode(name, configured)
+	entry.BillingDetails = ResolveLegacyBillingDetails(name, effective, configured)
+	if scope == nil {
+		declared, plugins := pricingProviders(g, name)
+		scope = &priceScope{declared: declared, plugins: plugins}
+	}
+	entry.OrdinaryChannelIDs = append(entry.OrdinaryChannelIDs, scope.ordinary.ids...)
+	slices.Sort(entry.OrdinaryChannelIDs)
+	if plugin, ok := g.GetByModel(scope.declared); ok {
+		entry.UsageSchema, _ = plugin.Meta.UsageForModel(scope.declared)
+	} else if target, ok := ResolveTaskModelAlias(g, name); ok {
+		if plugin, found := g.Get(target.PluginKey); found {
+			entry.UsageSchema, _ = plugin.Meta.UsageForModel(target.Declared)
+		}
+	}
+	variants, _ := configured[billing_setting.PluginBillingExprOption].(map[string]any)
+	keys := make(map[string]bool, len(variants)+len(scope.plugins))
+	for key := range variants {
+		keys[key] = false
+	}
+	for _, p := range scope.plugins {
+		keys[p.Meta.Key] = true
+	}
+	for _, key := range slices.Sorted(maps.Keys(keys)) {
+		config := pricingConfig(name, key, effective)
+		variant := ModelPricingPluginVariant{
+			PluginKey: key, PluginName: key, Configured: config.Override,
+			ChannelIDs: []int{}, UsageSchema: map[string]jsplugin.UsageFieldSchema{},
+		}
+		plugin, exists := g.Get(key)
+		if exists {
+			variant.PluginName, variant.Icon = plugin.Meta.Name, plugin.Meta.Icon
+		}
+		if !exists || !keys[key] {
+			variant.Stale = true
+			entry.PluginVariants = append(entry.PluginVariants, variant)
+			continue
+		}
+		if binding := scope.providers[key]; binding != nil {
+			variant.ChannelIDs = append(variant.ChannelIDs, binding.ids...)
+			slices.Sort(variant.ChannelIDs)
+		}
+		schema, examples := plugin.Meta.UsageForModels(scope.declared, name)
+		if schema != nil {
+			variant.UsageSchema = schema
+		}
+		variant.UsageExamples = examples
+		variant.Relay = plugin.Meta.RelaysModel(name)
+		var mapped billing_setting.PriceConfig
+		if scope.declared != name {
+			mapped = pricingConfig(scope.declared, key, effectiveModelPricing(values, scope.declared))
+		}
+		price := config.TaskPrice(mapped, variant.Relay)
+		variant.Effective, variant.PriceSource, variant.PriceModel = price.Expression, price.Source, price.Model
+		variant.Issue = price.Issue(variant.Relay, schema)
+		variant.Compatible = price.Tiered && variant.Issue == ""
+		entry.PluginVariants = append(entry.PluginVariants, variant)
+	}
+	return entry
+}
+
 // PreviewModelPricing resolves a complete editable draft using the same defaults
 // as the saved-price display and conversion. It has no write side effects.
 func PreviewModelPricing(name string, draft PricingValues) (PricingValues, error) {
+	entry, err := PreviewModelPricingEntry(name, draft)
+	if err != nil {
+		return nil, err
+	}
+	return entry.Effective, nil
+}
+
+func PreviewModelPricingEntry(name string, draft PricingValues) (*ModelPricingEntry, error) {
 	if draft == nil {
 		return nil, errors.New("pricing draft is required")
 	}
@@ -239,14 +338,30 @@ func PreviewModelPricing(name string, draft PricingValues) (PricingValues, error
 		return nil, err
 	}
 	replaceModelPricing(values, name, draft)
-	return effectiveModelPricing(values, name), nil
+	abilities, err := enabledPricingAbilities([]string{name}, nil)
+	if err != nil {
+		return nil, err
+	}
+	g := jsplugin.DefaultRegistry.Generation()
+	entry := modelPricingEntry(values, g, name, pricingScopes(g, abilities)[name])
+	return &entry, nil
 }
 
 func GetModelPricingSnapshot(names []string) (*ModelPricingSnapshot, error) {
+	abilities, err := enabledPricingAbilities(names, nil)
+	if err != nil {
+		return nil, err
+	}
+	g := jsplugin.DefaultRegistry.Generation()
+	return modelPricingSnapshot(names, g, pricingScopes(g, abilities))
+}
+
+func modelPricingSnapshot(names []string, generation *jsplugin.RoutingGeneration, scopes map[string]*priceScope) (*ModelPricingSnapshot, error) {
 	values, _, _, err := readModelPricingMaps(DB)
 	if err != nil {
 		return nil, err
 	}
+	builtins := billing_setting.GetBuiltinBillingExprCopy()
 	if len(names) == 0 {
 		nameSet := make(map[string]bool)
 		for key, entries := range values {
@@ -261,74 +376,26 @@ func GetModelPricingSnapshot(names []string) (*ModelPricingSnapshot, error) {
 				nameSet[name] = true
 			}
 		}
-		for name := range billing_setting.GetBuiltinBillingExprCopy() {
-			nameSet[name] = true
+		// Include unpriced active task models so the editor can show their
+		// channel bindings. Unused built-in prices stay out of the snapshot.
+		for name, scope := range scopes {
+			if _, builtin := builtins[name]; builtin || slices.ContainsFunc(scope.plugins, func(p *jsplugin.LoadedPlugin) bool { return len(scope.providers[p.Meta.Key].ids) > 0 }) {
+				nameSet[name] = true
+			}
 		}
+		maps.DeleteFunc(builtins, func(name, _ string) bool { return !nameSet[name] })
 		for name := range nameSet {
 			names = append(names, name)
 		}
 	}
 	sort.Strings(names)
 	result := &ModelPricingSnapshot{Entries: make([]ModelPricingEntry, 0, len(names)), Options: make(map[string]string), EmptyVersion: ModelPricingVersion(PricingValues{})}
-	generation := jsplugin.DefaultRegistry.Generation()
 	for _, name := range names {
-		configured := modelPricingValues(values, name)
-		entry := ModelPricingEntry{ModelName: name, Version: ModelPricingVersion(configured), Configured: configured,
-			ModelPricingDescription: ModelPricingDescription{Effective: effectiveModelPricing(values, name)}}
-		entry.CacheWriteMode = ResolveCacheWriteMode(name, configured)
-		entry.BillingDetails = ResolveLegacyBillingDetails(name, entry.Effective, configured)
-		if plugin, ok := generation.GetByModel(name); ok {
-			entry.UsageSchema, _ = plugin.Meta.UsageForModel(name)
-		} else if target, ok := ResolveTaskModelAlias(generation, name); ok {
-			if plugin, ok := generation.Get(target.PluginKey); ok {
-				entry.UsageSchema, _ = plugin.Meta.UsageForModel(target.Declared)
-			}
-		}
-		plugins := generation.PluginsByModel(name)
-		configuredVariants, _ := configured[billing_setting.PluginBillingExprOption].(map[string]any)
-		if len(plugins) >= 2 || len(configuredVariants) > 0 {
-			keys := make(map[string]bool, len(plugins)+len(configuredVariants))
-			for _, plugin := range plugins {
-				keys[plugin.Meta.Key] = true
-			}
-			for key := range configuredVariants {
-				keys[key] = true
-			}
-			for _, key := range slices.Sorted(maps.Keys(keys)) {
-				configuredValue, overridden := configuredVariants[key]
-				configuredExpr, _ := configuredValue.(string)
-				plugin, exists := generation.Get(key)
-				if !exists || !slices.Contains(plugin.Meta.Models, name) {
-					variant := ModelPricingPluginVariant{
-						PluginKey: key, PluginName: key, Configured: configuredExpr,
-						UsageSchema: map[string]jsplugin.UsageFieldSchema{}, Stale: true,
-					}
-					if exists {
-						variant.PluginName, variant.Icon = plugin.Meta.Name, plugin.Meta.Icon
-					}
-					entry.PluginVariants = append(entry.PluginVariants, variant)
-					continue
-				}
-				schema, examples := plugin.Meta.UsageForModel(name)
-				if schema == nil {
-					schema = map[string]jsplugin.UsageFieldSchema{}
-				}
-				expression := configuredExpr
-				if !overridden && entry.Effective["billing_setting.billing_mode"] == billing_setting.BillingModeTieredExpr {
-					expression, _ = entry.Effective["billing_setting.billing_expr"].(string)
-				}
-				entry.PluginVariants = append(entry.PluginVariants, ModelPricingPluginVariant{
-					PluginKey: plugin.Meta.Key, PluginName: plugin.Meta.Name, Icon: plugin.Meta.Icon,
-					UsageSchema: schema, UsageExamples: examples, Configured: configuredExpr, Effective: expression,
-					Compatible: billing_setting.TaskExprCompatible(expression, schema),
-				})
-			}
-		}
-		result.Entries = append(result.Entries, entry)
+		result.Entries = append(result.Entries, modelPricingEntry(values, generation, name, scopes[name]))
 	}
 	// Preserve the existing settings editor's full-map interface. Built-in
 	// expressions are display defaults only; per-model writes do not persist them.
-	for name, expression := range billing_setting.GetBuiltinBillingExprCopy() {
+	for name, expression := range builtins {
 		effective := effectiveModelPricing(values, name)
 		if effective["billing_setting.billing_mode"] != "tiered_expr" {
 			continue
@@ -348,6 +415,130 @@ func GetModelPricingSnapshot(names []string) (*ModelPricingSnapshot, error) {
 		result.Options[key] = string(encoded)
 	}
 	return result, nil
+}
+
+// Reasons a plugin provider cannot charge a task model with the saved prices.
+const (
+	ModelPricingIssueUnconfigured = billing_setting.TaskPriceMissing
+	ModelPricingIssueIncompatible = billing_setting.TaskPriceIncompatible
+	ModelPricingIssueStale        = "stale"
+)
+
+type ModelPricingIssue struct {
+	ModelName  string `json:"model_name"`
+	PluginKey  string `json:"plugin_key"`
+	PluginName string `json:"plugin_name"`
+	Reason     string `json:"reason"`
+}
+
+// GetModelPricingIssues reads the provider variants of the pricing snapshot for
+// every model a live plugin declares and an enabled channel serves, and every
+// model a saved provider price names. A channel serves a declared model under
+// its own spelling, a case variant or a channel alias. A provider of a served
+// model with neither an expression nor a per-call price is unconfigured, and
+// one whose expression reads usage its schema lacks is incompatible. A saved
+// provider price whose plugin is not installed or whose installed version no
+// longer declares the model is stale, whether or not a channel serves it. A
+// plugin switched off keeps its prices for when it is switched back on. An
+// empty pluginKey covers every plugin.
+func GetModelPricingIssues(pluginKey string) ([]ModelPricingIssue, error) {
+	generation := jsplugin.DefaultRegistry.Generation()
+	abilities, err := GetAllEnableAbilityWithChannels()
+	if err != nil {
+		return nil, err
+	}
+	scopes := pricingScopes(generation, abilities)
+	names := make(map[string]bool)
+	for name, scope := range scopes {
+		for key, binding := range scope.providers {
+			if len(binding.ids) > 0 && (pluginKey == "" || pluginKey == key) {
+				names[name] = true
+			}
+		}
+	}
+	// Models of the installed versions of plugins with saved prices that are
+	// missing from the live generation, such as plugins switched off.
+	stopped := make(map[string][]string)
+	for key := range billing_setting.GetPluginBillingExprCopy() {
+		plugin, name, ok := billing_setting.SplitPluginBillingExprKey(key)
+		if !ok || (pluginKey != "" && plugin != pluginKey) {
+			continue
+		}
+		names[name] = true
+		if _, live := generation.Get(plugin); live {
+			continue
+		}
+		if _, read := stopped[plugin]; read {
+			continue
+		}
+		models, err := installedTaskPluginModels(plugin)
+		if err != nil {
+			return nil, err
+		}
+		stopped[plugin] = models
+	}
+	issues := make([]ModelPricingIssue, 0)
+	if len(names) == 0 {
+		return issues, nil
+	}
+	snapshot, err := modelPricingSnapshot(slices.Collect(maps.Keys(names)), generation, scopes)
+	if err != nil {
+		return nil, err
+	}
+	for _, entry := range snapshot.Entries {
+		for _, variant := range entry.PluginVariants {
+			if pluginKey != "" && variant.PluginKey != pluginKey {
+				continue
+			}
+			reason := variant.Issue
+			if variant.Stale {
+				if slices.Contains(stopped[variant.PluginKey], entry.ModelName) {
+					continue
+				}
+				reason = ModelPricingIssueStale
+			} else if len(variant.ChannelIDs) == 0 || reason == "" {
+				continue
+			}
+			name := entry.ModelName
+			if !variant.Stale && variant.Configured == "" {
+				if scope := scopes[name]; scope != nil && (variant.PriceModel != name || variant.PriceSource == "") {
+					name = scope.declared
+				}
+			}
+			issues = append(issues, ModelPricingIssue{ModelName: name, PluginKey: variant.PluginKey, PluginName: variant.PluginName, Reason: reason})
+		}
+	}
+	slices.SortFunc(issues, func(a, b ModelPricingIssue) int {
+		if a.ModelName == b.ModelName {
+			return strings.Compare(a.PluginKey, b.PluginKey)
+		}
+		return strings.Compare(a.ModelName, b.ModelName)
+	})
+	return slices.Compact(issues), nil
+}
+
+// installedTaskPluginModels returns the models declared by the installed version
+// of a plugin: its active override row, or else its built-in. A plugin that is
+// not installed declares none, and neither does a stored source that no longer
+// compiles.
+func installedTaskPluginModels(key string) ([]string, error) {
+	row, err := GetTaskPluginVersion(key, "")
+	if err == nil {
+		loaded, compileErr := jsplugin.CompilePlugin(string(row.Source), jsplugin.Options{Key: row.Key, Version: row.Version})
+		if compileErr != nil {
+			return nil, nil
+		}
+		return loaded.Meta.Models, nil
+	}
+	if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, err
+	}
+	for _, meta := range jsplugin.DefaultRegistry.Snapshot().Factory {
+		if meta.Key == key {
+			return meta.Models, nil
+		}
+	}
+	return nil, nil
 }
 
 func ValidateModelPricing(name string, values PricingValues) error {
@@ -385,13 +576,25 @@ func validateModelPricing(name string, values, previous PricingValues) error {
 				return fmt.Errorf("model %s: plugin %s: billing expression is required", name, key)
 			}
 			plugin, exists := generation.Get(key)
-			if !exists || !slices.Contains(plugin.Meta.Models, name) {
-				if previousVariants[key] == expression {
-					continue
+			declared := false
+			usageModel := name
+			if exists {
+				_, usageModel, declared = ResolveTaskPluginModel(generation, name, plugin.Meta.Models)
+				if declared {
+					declared, _ = jsplugin.TaskModelBinding(plugin.Meta, usageModel)
 				}
+			}
+			// An unchanged override stays saveable after its plugin disappears or
+			// stops declaring the model. A sole provider also keeps it after
+			// narrowing its usage profile; relay checks shared models against
+			// each profile, so their prices must follow it.
+			if previousVariants[key] == expression && (!declared || !generation.SharedModel(usageModel)) {
+				continue
+			}
+			if !declared {
 				return fmt.Errorf("model %s: plugin %s does not declare this model", name, key)
 			}
-			schema, _ := plugin.Meta.UsageForModel(name)
+			schema, _ := plugin.Meta.UsageForModel(usageModel)
 			if err := billing_setting.SmokeTestTaskExpr(expression, schema); err != nil {
 				return fmt.Errorf("model %s: plugin %s: %w", name, key, err)
 			}
@@ -420,10 +623,26 @@ func validateModelPricing(name string, values, previous PricingValues) error {
 			if _, err := billingexpr.CompileFromCache(expression); err != nil {
 				return fmt.Errorf("model %s: %w", name, err)
 			}
+			// An unchanged expression a sole provider has been charging with keeps
+			// its price after the plugin narrows its usage profile; relay checks
+			// shared models against each profile, so their prices must follow it.
+			unchanged := previous[key] == expression
+			if !unchanged && billingexpr.UsedVars(expression)["u"] && billingexpr.UsesChatQuantities(expression) {
+				return fmt.Errorf("model %s: an expression cannot read both u() usage facts and chat request quantities such as token counts or image_count", name)
+			}
 			var err error
 			if plugins := generation.PluginsByModel(name); len(plugins) > 0 {
+				// A chat price is tested as one; the plugins it cannot price
+				// show as unconfigured and reject tasks until they get a price.
+				chatPrice := false
 				for _, plugin := range plugins {
-					if _, overridden := variants[plugin.Meta.Key]; overridden {
+					_, overridden := variants[plugin.Meta.Key]
+					_, wasOverridden := previousVariants[plugin.Meta.Key]
+					if overridden || (unchanged && !wasOverridden && len(plugins) == 1) {
+						continue
+					}
+					if !billing_setting.TaskPriceExpr(expression, false, plugin.Meta.RelaysModel(name)) {
+						chatPrice = true
 						continue
 					}
 					schema, _ := plugin.Meta.UsageForModel(name)
@@ -431,14 +650,23 @@ func validateModelPricing(name string, values, previous PricingValues) error {
 						return fmt.Errorf("model %s: plugin %s: %w", name, plugin.Meta.Key, err)
 					}
 				}
-			} else if target, resolved := ResolveTaskModelAlias(generation, name); resolved {
-				if plugin, ok := generation.Get(target.PluginKey); ok {
-					schema, _ := plugin.Meta.UsageForModel(target.Declared)
-					err = billing_setting.SmokeTestTaskExpr(expression, schema)
-				} else {
+				if chatPrice && !unchanged {
 					err = billing_setting.SmokeTestExpr(expression)
 				}
-			} else if previous[key] != expression || len(billingexpr.UsedUsageKeys(expression)) == 0 {
+			} else if target, resolved := ResolveTaskModelAlias(generation, name); resolved {
+				plugin, ok := generation.Get(target.PluginKey)
+				switch {
+				case !ok:
+					err = billing_setting.SmokeTestExpr(expression)
+				case !billing_setting.TaskPriceExpr(expression, false, plugin.Meta.RelaysModel(name)):
+					if !unchanged {
+						err = billing_setting.SmokeTestExpr(expression)
+					}
+				case !unchanged || generation.SharedModel(target.Declared):
+					schema, _ := plugin.Meta.UsageForModel(target.Declared)
+					err = billing_setting.SmokeTestTaskExpr(expression, schema)
+				}
+			} else if !unchanged || len(billingexpr.UsedUsageKeys(expression)) == 0 {
 				err = billing_setting.SmokeTestExpr(expression)
 			}
 			// With no remaining plugin, an unchanged stored usage expression has
@@ -548,7 +776,7 @@ func mutateModelPricingOptions(mutate func(*gorm.DB, map[string]map[string]any) 
 			return err
 		}
 		if len(duplicated) > 0 {
-			common.SysError("options table has duplicate pricing keys [" + strings.Join(duplicated, ", ") + "]; the table is missing a primary key")
+			common.SysError(common.LogText("options table has duplicate pricing keys [%s]; the table is missing a primary key", strings.Join(duplicated, ", ")))
 		}
 		defaults := defaultPricingMaps()
 		for _, key := range modelPricingOptionKeys {
@@ -582,6 +810,7 @@ func mutateModelPricingOptions(mutate func(*gorm.DB, map[string]map[string]any) 
 	if err != nil {
 		return err
 	}
+	BumpSyncTopic(SyncTopicOptions)
 	for _, key := range modelPricingOptionKeys {
 		encoded, _ := common.Marshal(committed[key])
 		if err := updateOptionMap(key, string(encoded)); err != nil {

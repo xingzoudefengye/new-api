@@ -64,9 +64,16 @@ export type ModelRow = ModelPricingSnapshot & {
 export const hasPricingValue = (value?: string) =>
   value !== undefined && value !== ''
 
+export const hasOnlyProviderPrices = (row: ModelPricingSnapshot) =>
+  row.billingMode !== 'tiered_expr' &&
+  !hasPricingValue(row.price) &&
+  !hasPricingValue(row.ratio) &&
+  Object.keys(row.pluginBillingExpr ?? {}).length > 0
+
 export const isBasePricingUnset = (snapshot?: ModelPricingSnapshot) =>
   !snapshot ||
-  (snapshot.billingMode !== 'tiered_expr' &&
+  (!hasOnlyProviderPrices(snapshot) &&
+    snapshot.billingMode !== 'tiered_expr' &&
     !hasPricingValue(snapshot.price) &&
     !hasPricingValue(snapshot.ratio))
 
@@ -89,14 +96,6 @@ export const getModeLabel = (mode?: string) => {
   return 'Per-token (deprecated)'
 }
 
-export const getModeVariant = (
-  mode?: string
-): 'warning' | 'info' | 'success' => {
-  if (mode === 'per-request') return 'warning'
-  if (mode === 'tiered_expr') return 'info'
-  return 'success'
-}
-
 const getExpressionSummary = (
   row: ModelPricingSnapshot,
   t: (key: string) => string
@@ -112,6 +111,7 @@ export const getPriceSummary = (
   row: ModelPricingSnapshot,
   t: (key: string) => string
 ) => {
+  if (hasOnlyProviderPrices(row)) return t('Usage prices')
   if (row.billingMode === 'tiered_expr') {
     return getExpressionSummary(row, t)
   }
@@ -129,6 +129,9 @@ export const getPriceDetail = (
   row: ModelPricingSnapshot,
   t: (key: string) => string
 ) => {
+  if (hasOnlyProviderPrices(row)) {
+    return Object.keys(row.pluginBillingExpr ?? {}).join(', ')
+  }
   if (row.billingMode === 'tiered_expr') {
     return row.requestRuleExpr
       ? t('Includes request rules')
@@ -313,4 +316,27 @@ export const getSnapshotSignature = (snapshot?: ModelPricingSnapshot) => {
       ([a], [b]) => a.localeCompare(b)
     ),
   })
+}
+
+/** One model's saved price next to its draft; the saved price is shown first. */
+export const buildModelRow = (
+  name: string,
+  saved?: ModelPricingSnapshot,
+  draft?: ModelPricingSnapshot
+): ModelRow => ({
+  ...(saved ?? draft ?? { name, billingMode: 'per-token', hasConflict: false }),
+  saved,
+  draft,
+  isDraftChanged: getSnapshotSignature(saved) !== getSnapshotSignature(draft),
+  isDraftDeleted: Boolean(saved && !draft),
+  isDraftNew: Boolean(!saved && draft),
+})
+
+export type PriceChangeKind = 'added' | 'modified' | 'deleted'
+
+export const getPriceChangeKind = (row: ModelRow): PriceChangeKind | null => {
+  if (row.isDraftDeleted) return 'deleted'
+  if (row.isDraftNew) return 'added'
+  if (row.isDraftChanged) return 'modified'
+  return null
 }
